@@ -1,0 +1,116 @@
+"""
+Centralized configuration for System Insight Engine.
+
+All tuneable constants and paths live here so they can be adjusted
+without touching module internals.
+"""
+
+import logging
+import os
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+# ---------------------------------------------------------------------------
+# Paths
+# ---------------------------------------------------------------------------
+BASE_DIR = Path(__file__).resolve().parent
+DB_PATH = BASE_DIR / "system_metrics.db"
+MODELS_DIR = BASE_DIR / "analysis" / "models"
+REPORTS_DIR = BASE_DIR / "reports"
+LOG_FILE = BASE_DIR / "system-insight-engine.log"
+
+# Ensure directories exist
+MODELS_DIR.mkdir(parents=True, exist_ok=True)
+REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+
+# ---------------------------------------------------------------------------
+# Monitoring
+# ---------------------------------------------------------------------------
+SAMPLING_INTERVAL_SECONDS: int = 5
+RETENTION_DAYS: int = 30           # Rows older than this may be pruned
+
+# ---------------------------------------------------------------------------
+# Anomaly detection weights  (must sum to 1.0)
+# ---------------------------------------------------------------------------
+ANOMALY_WEIGHT_ISO: float = 0.40   # IsolationForest normalized score
+ANOMALY_WEIGHT_Z: float = 0.25     # Aggregate z-score magnitude
+ANOMALY_WEIGHT_TREND: float = 0.15 # Trend / predictive risk
+ANOMALY_WEIGHT_CONTEXT: float = 0.20  # Context-aware model signal
+
+# Minimum composite score to persist an anomaly (filters noise)
+ANOMALY_SCORE_THRESHOLD: float = 0.35
+
+# IsolationForest contamination (fraction of expected anomalies in training data)
+ANOMALY_CONTAMINATION: float = 0.02
+
+# Minimum seconds between persisted anomalies (suppresses bursts)
+ANOMALY_COOLDOWN_SECONDS: int = 120
+
+# ---------------------------------------------------------------------------
+# Severity thresholds (on final anomaly_score 0–1)
+# Calibrated against observed composite-score ceiling (~0.65 with current
+# weights).  High = genuinely severe multi-metric event; Medium = notable
+# single-metric deviation; Low = marginal / borderline detection.
+# ---------------------------------------------------------------------------
+SEVERITY_HIGH: float = 0.62
+SEVERITY_MEDIUM: float = 0.45
+
+# ---------------------------------------------------------------------------
+# Predictive engine
+# ---------------------------------------------------------------------------
+DISK_THRESHOLD_PERCENT: float = 95.0
+MEM_LEAK_SLOPE_THRESHOLD: float = 0.01   # %/sample
+MEM_LEAK_SUSTAINED_WINDOWS: int = 5
+PREDICT_SAMPLE_COUNT: int = 120
+
+# ---------------------------------------------------------------------------
+# Context model
+# ---------------------------------------------------------------------------
+CONTEXT_ISO_ESTIMATORS: int = 100
+CONTEXT_CONTAMINATION: float = 0.02
+CONTEXT_RANDOM_STATE: int = 42
+MIN_CONTEXT_ROWS: int = 50          # Minimum rows before training a context model
+
+# ---------------------------------------------------------------------------
+# Health scoring weights
+# ---------------------------------------------------------------------------
+HEALTH_W_ANOMALY_SCORE: float = 0.30
+HEALTH_W_TREND_RISK: float = 0.25
+HEALTH_W_ANOMALY_DENSITY: float = 0.25
+HEALTH_W_PROCESS_RISK: float = 0.20
+
+# ---------------------------------------------------------------------------
+# Process baseline
+# ---------------------------------------------------------------------------
+PROCESS_TOP_N: int = 10             # Track top N processes per sample
+PROCESS_SIGMA_THRESHOLD: float = 3.0
+
+# ---------------------------------------------------------------------------
+# Logging setup
+# ---------------------------------------------------------------------------
+
+def setup_logging(level: int = logging.INFO) -> logging.Logger:
+    """Configure and return the application-wide logger."""
+    logger = logging.getLogger("system_insight_engine")
+    if logger.handlers:
+        return logger  # already configured
+
+    logger.setLevel(level)
+    fmt = logging.Formatter(
+        "%(asctime)s  %(levelname)-8s  %(name)s  %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S",
+    )
+
+    # Rotating file handler – 5 MB max, keep 3 backups
+    fh = RotatingFileHandler(str(LOG_FILE), maxBytes=5_000_000, backupCount=3)
+    fh.setLevel(level)
+    fh.setFormatter(fmt)
+    logger.addHandler(fh)
+
+    # Console handler (INFO and above)
+    ch = logging.StreamHandler()
+    ch.setLevel(logging.INFO)
+    ch.setFormatter(fmt)
+    logger.addHandler(ch)
+
+    return logger
