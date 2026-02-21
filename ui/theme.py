@@ -1,0 +1,526 @@
+"""
+Theme System — Dark QSS theme for System Insight Engine.
+
+Provides a professionally designed dark theme and a helper to apply it.
+
+Usage::
+
+    from ui.theme import apply_theme, Theme
+
+    apply_theme(app, Theme.DARK)       # apply dark mode
+"""
+
+from __future__ import annotations
+
+from enum import Enum
+from typing import Dict
+
+from PySide6.QtGui import QFont, QFontDatabase
+
+
+class Theme(Enum):
+    DARK = "dark"
+
+
+# ---- Color palette --------------------------------------------------------
+
+PALETTE: Dict[Theme, Dict[str, str]] = {
+    Theme.DARK: {
+        # Backgrounds
+        "bg_base":       "#0f172a",    # main window
+        "bg_surface":    "#17213a",    # cards, panels
+        "bg_surface_2":  "#1f2b4a",    # elevated surfaces (tabs, inputs)
+        "bg_overlay":    "#27365c",    # hover / overlay
+        "bg_input":      "#1b2743",    # combo box, scroll area
+        # Borders
+        "border":        "#31456f",
+        "border_light":  "#446096",
+        # Text
+        "text":          "#e2e8f0",
+        "text_dim":      "#b7c3de",
+        "text_muted":    "#8ea2c7",
+        # Accent
+        "accent":        "#7c5cff",    # vivid violet accent
+        "accent_hover":  "#9277ff",
+        "accent_pressed":"#6949f2",
+        # Status colors
+        "green":         "#34d399",
+        "yellow":        "#fbbf24",
+        "red":           "#fb7185",
+        "orange":        "#fb923c",
+        "purple":        "#a78bfa",
+        # Tab
+        "tab_active":    "#7c5cff",
+        "tab_inactive":  "#24365d",
+        # Card accents (left border)
+        "card_cpu":      "#60a5fa",
+        "card_ram":      "#34d399",
+        "card_disk":     "#a78bfa",
+        "card_gpu":      "#fb923c",
+        # Charts
+        "chart_bg":      "#0f172a",
+        "chart_grid":    "#31456f",
+        # Scrollbar
+        "scrollbar":     "#31456f",
+        "scrollbar_hover": "#446096",
+        # Incident banner
+        "incident_bg":   "#2f2a1b",
+        "incident_text": "#fde68a",
+        # Selection
+        "selection_bg":  "#334a78",
+        "selection_text": "#ecf1ff",
+    },
+}
+
+
+def _build_qss(p: Dict[str, str]) -> str:
+    """Build a complete QSS stylesheet from a palette dict."""
+    return f"""
+/* ================================================================
+   Global
+   ================================================================ */
+QMainWindow {{
+    background-color: {p['bg_base']};
+    color: {p['text']};
+}}
+
+QWidget {{
+    color: {p['text']};
+    font-family: "Inter", "Segoe UI Variable Text", "Segoe UI", sans-serif;
+    font-size: 10pt;
+}}
+
+QToolTip {{
+    background-color: {p['bg_surface_2']};
+    color: {p['text']};
+    border: 1px solid {p['border']};
+    border-radius: 4px;
+    padding: 4px 8px;
+    font-size: 9pt;
+}}
+
+/* ================================================================
+   Tab Widget
+   ================================================================ */
+QTabWidget::pane {{
+    border: none;
+    background-color: {p['bg_base']};
+}}
+
+QTabBar {{
+    background: transparent;
+}}
+
+QTabBar::tab {{
+    background: {p['tab_inactive']};
+    color: {p['text_dim']};
+    border: none;
+    padding: 10px 22px;
+    margin-right: 4px;
+    border-top-left-radius: 8px;
+    border-top-right-radius: 8px;
+    font-weight: 500;
+    font-size: 10pt;
+    min-width: 100px;
+}}
+
+QTabBar::tab:selected {{
+    background: {p['bg_surface']};
+    color: {p['accent']};
+    font-weight: 600;
+    border-bottom: 2px solid {p['accent']};
+}}
+
+QTabBar::tab:hover:!selected {{
+    background: {p['bg_overlay']};
+    color: {p['text']};
+}}
+
+/* ================================================================
+   Buttons
+   ================================================================ */
+QPushButton {{
+    background-color: {p['accent']};
+    color: #ffffff;
+    border: none;
+    border-radius: 8px;
+    padding: 9px 18px;
+    font-weight: 600;
+    font-size: 9.5pt;
+}}
+
+QPushButton:hover {{
+    background-color: {p['accent_hover']};
+}}
+
+QPushButton:pressed {{
+    background-color: {p['accent_pressed']};
+}}
+
+QPushButton:disabled {{
+    background-color: {p['bg_overlay']};
+    color: {p['text_muted']};
+}}
+
+QPushButton[class="secondary"] {{
+    background-color: {p['bg_surface_2']};
+    color: {p['text']};
+    border: 1px solid {p['border']};
+}}
+
+QPushButton[class="secondary"]:hover {{
+    background-color: {p['bg_overlay']};
+}}
+
+/* ================================================================
+   Frames / Cards
+   ================================================================ */
+QFrame[class="card"] {{
+    background-color: {p['bg_surface']};
+    border: 1px solid {p['border']};
+    border-radius: 12px;
+    padding: 8px;
+}}
+
+QFrame[class="summary-card"] {{
+    background-color: {p['bg_surface']};
+    border: 1px solid {p['border']};
+    border-radius: 12px;
+    padding: 12px;
+}}
+
+/* ================================================================
+   Labels  
+   ================================================================ */
+QLabel {{
+    color: {p['text']};
+    background: transparent;
+    border: none;
+}}
+
+QLabel[class="title"] {{
+    color: {p['text_muted']};
+    font-size: 9pt;
+}}
+
+QLabel[class="value"] {{
+    font-size: 22pt;
+    font-weight: bold;
+}}
+
+QLabel[class="subtitle"] {{
+    color: {p['text_muted']};
+    font-size: 8pt;
+}}
+
+QLabel[class="section-header"] {{
+    font-weight: bold;
+    font-size: 10pt;
+    color: {p['text']};
+}}
+
+QLabel[class="description"] {{
+    color: {p['text']};
+    padding: 6px;
+    background: {p['bg_surface_2']};
+    border-radius: 4px;
+}}
+
+QLabel[class="incident-banner"] {{
+    padding: 8px 12px;
+    background: {p['incident_bg']};
+    color: {p['incident_text']};
+    border-radius: 6px;
+    font-size: 9pt;
+}}
+
+QLabel[class="status-reason"] {{
+    color: {p['text_dim']};
+}}
+
+/* ================================================================
+   List Widget 
+   ================================================================ */
+QListWidget {{
+    background-color: {p['bg_surface']};
+    border: 1px solid {p['border']};
+    border-radius: 6px;
+    padding: 4px;
+    outline: none;
+}}
+
+QListWidget::item {{
+    padding: 8px 10px;
+    border-radius: 4px;
+    margin: 1px 2px;
+}}
+
+QListWidget::item:selected {{
+    background-color: {p['selection_bg']};
+    color: {p['selection_text']};
+}}
+
+QListWidget::item:hover:!selected {{
+    background-color: {p['bg_overlay']};
+}}
+
+/* ================================================================
+   Combo Box
+   ================================================================ */
+QComboBox {{
+    background-color: {p['bg_input']};
+    color: {p['text']};
+    border: 1px solid {p['border']};
+    border-radius: 6px;
+    padding: 5px 12px;
+    min-width: 100px;
+    font-size: 9pt;
+}}
+
+QComboBox::drop-down {{
+    border: none;
+    width: 24px;
+}}
+
+QComboBox::down-arrow {{
+    image: none;
+    border-left: 5px solid transparent;
+    border-right: 5px solid transparent;
+    border-top: 6px solid {p['text_dim']};
+    margin-right: 8px;
+}}
+
+QComboBox QAbstractItemView {{
+    background-color: {p['bg_surface']};
+    color: {p['text']};
+    border: 1px solid {p['border']};
+    selection-background-color: {p['selection_bg']};
+    selection-color: {p['selection_text']};
+    border-radius: 4px;
+    padding: 4px;
+}}
+
+/* ================================================================
+   Scroll Area / Scrollbars
+   ================================================================ */
+QScrollArea {{
+    background-color: {p['bg_base']};
+    border: none;
+}}
+
+QScrollBar:vertical {{
+    background: transparent;
+    width: 10px;
+    margin: 0;
+}}
+
+QScrollBar::handle:vertical {{
+    background: {p['scrollbar']};
+    min-height: 30px;
+    border-radius: 5px;
+}}
+
+QScrollBar::handle:vertical:hover {{
+    background: {p['scrollbar_hover']};
+}}
+
+QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+    height: 0;
+}}
+
+QScrollBar:horizontal {{
+    background: transparent;
+    height: 10px;
+    margin: 0;
+}}
+
+QScrollBar::handle:horizontal {{
+    background: {p['scrollbar']};
+    min-width: 30px;
+    border-radius: 5px;
+}}
+
+QScrollBar::handle:horizontal:hover {{
+    background: {p['scrollbar_hover']};
+}}
+
+QScrollBar::add-line:horizontal, QScrollBar::sub-line:horizontal {{
+    width: 0;
+}}
+
+/* ================================================================
+   Splitter
+   ================================================================ */
+QSplitter::handle {{
+    background-color: {p['border']};
+    width: 2px;
+    margin: 4px 2px;
+    border-radius: 1px;
+}}
+
+QSplitter::handle:hover {{
+    background-color: {p['accent']};
+}}
+
+/* ================================================================
+   Status Bar
+   ================================================================ */
+QStatusBar {{
+    background-color: {p['bg_surface']};
+    color: {p['text_dim']};
+    border-top: 1px solid {p['border']};
+    font-size: 8.5pt;
+    padding: 2px 8px;
+}}
+
+QStatusBar QLabel {{
+    color: {p['text_dim']};
+    font-size: 8.5pt;
+}}
+
+/* ================================================================
+   Message Box
+   ================================================================ */
+QMessageBox {{
+    background-color: {p['bg_surface']};
+    color: {p['text']};
+}}
+
+QMessageBox QLabel {{
+    color: {p['text']};
+}}
+
+QMessageBox QPushButton {{
+    min-width: 80px;
+}}
+
+/* ================================================================
+   Menu (system tray)
+   ================================================================ */
+QMenu {{
+    background-color: {p['bg_surface']};
+    color: {p['text']};
+    border: 1px solid {p['border']};
+    border-radius: 6px;
+    padding: 4px;
+}}
+
+QMenu::item {{
+    padding: 6px 24px;
+    border-radius: 4px;
+}}
+
+QMenu::item:selected {{
+    background-color: {p['selection_bg']};
+}}
+
+/* ================================================================
+   Progress Bar (used in delegate)
+   ================================================================ */
+QProgressBar {{
+    background-color: {p['bg_surface_2']};
+    border: none;
+    border-radius: 3px;
+    height: 6px;
+    text-align: center;
+    font-size: 0px;
+}}
+
+QProgressBar::chunk {{
+    background-color: {p['accent']};
+    border-radius: 3px;
+}}
+
+/* ================================================================
+   Recommendations / Action Cards
+   ================================================================ */
+QFrame[class="rec-card"] {{
+    background-color: {p['bg_surface']};
+    border: 1px solid {p['border']};
+    border-left: 3px solid {p['accent']};
+    border-radius: 10px;
+    padding: 10px 14px;
+}}
+
+QFrame[class="legend-frame"] {{
+    background-color: {p['bg_surface']};
+    border: 1px solid {p['border']};
+    border-radius: 8px;
+    padding: 6px 12px;
+}}
+
+QPushButton[class="action-sm"] {{
+    background-color: {p['bg_surface_2']};
+    color: {p['text']};
+    border: 1px solid {p['border']};
+    border-radius: 6px;
+    padding: 5px 12px;
+    font-size: 8.5pt;
+    font-weight: 500;
+}}
+
+QPushButton[class="action-sm"]:hover {{
+    background-color: {p['bg_overlay']};
+    border-color: {p['accent']};
+}}
+
+QPushButton[class="action-sm-accent"] {{
+    background-color: {p['accent']};
+    color: #ffffff;
+    border: none;
+    border-radius: 6px;
+    padding: 5px 12px;
+    font-size: 8.5pt;
+    font-weight: 600;
+}}
+
+QPushButton[class="action-sm-accent"]:hover {{
+    background-color: {p['accent_hover']};
+}}
+
+QPushButton[class="action-destructive"] {{
+    background-color: transparent;
+    color: {p['red']};
+    border: 1px solid {p['red']};
+    border-radius: 6px;
+    padding: 5px 12px;
+    font-size: 8.5pt;
+    font-weight: 500;
+}}
+
+QPushButton[class="action-destructive"]:hover {{
+    background-color: {p['red']};
+    color: #ffffff;
+}}
+"""
+
+
+# Pre-built stylesheets
+_STYLESHEETS: Dict[Theme, str] = {
+    theme: _build_qss(PALETTE[theme]) for theme in Theme
+}
+
+
+def get_stylesheet(theme: Theme) -> str:
+    """Return the full QSS string for the given theme."""
+    return _STYLESHEETS[theme]
+
+
+def get_palette(theme: Theme) -> Dict[str, str]:
+    """Return the colour palette dict for the given theme."""
+    return PALETTE[theme]
+
+
+def apply_theme(app, theme: Theme) -> None:
+    """Apply a theme to the given QApplication."""
+    preferred_fonts = [
+        "Inter",
+        "Segoe UI Variable Text",
+        "Segoe UI",
+        "Roboto",
+        "Noto Sans",
+    ]
+    available = set(QFontDatabase.families())
+    selected = next((name for name in preferred_fonts if name in available), "Segoe UI")
+    app.setFont(QFont(selected, 10))
+    app.setStyleSheet(get_stylesheet(theme))

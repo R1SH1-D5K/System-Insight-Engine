@@ -1,0 +1,10 @@
+Traceback (most recent call last):
+  File "C:\Users\Rishi\Workspace\system-insight-engine\scripts\do_reprocess.py", line 29, in <module>
+    ad.detect_and_score(rows[i : i + 500], db_manager=DB)
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "C:\Users\Rishi\Workspace\system-insight-engine\analysis\anomaly_detector.py", line 338, in detect_and_score
+    info = self.score_row(smooth_row, trend_risk=trend_risk, ignore_metrics=ignore_metrics)
+  File "C:\Users\Rishi\Workspace\system-insight-engine\analysis\anomaly_detector.py", line 223, in score_row
+    proc_weight = _PROC_WEIGHT
+                  ^^^^^^^^^^^^
+NameError: name '_PROC_WEIGHT' is not defined

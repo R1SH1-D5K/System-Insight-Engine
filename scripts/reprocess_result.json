@@ -1,0 +1,8 @@
+{
+  "total": 3,
+  "severity": {
+    "Low": 3
+  },
+  "threshold": 0.35,
+  "cooldown": 120
+}
