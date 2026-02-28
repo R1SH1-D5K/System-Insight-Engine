@@ -28,25 +28,27 @@ import psutil
 from PySide6.QtWidgets import (
     QMainWindow, QTabWidget, QWidget, QLabel, QVBoxLayout, QHBoxLayout,
     QGridLayout, QFrame, QListWidget, QListWidgetItem, QSplitter,
-    QPushButton, QComboBox, QProgressBar, QMessageBox, QScrollArea,
-    QStatusBar, QFileDialog, QToolTip, QApplication,
+    QPushButton, QComboBox, QMessageBox, QScrollArea,
+    QStatusBar, QFileDialog, QApplication,
     QSystemTrayIcon, QMenu, QGraphicsDropShadowEffect,
     QStyledItemDelegate, QStyleOptionViewItem, QStyle,
     QSizePolicy,
 )
 from PySide6.QtCore import (
     Qt, QTimer, Signal, QObject, QRectF, QPropertyAnimation,
-    QEasingCurve, Property, QSize, QRect, QPoint,
+    QEasingCurve, Property, QSize,
 )
 from PySide6.QtGui import (
-    QFont, QColor, QPainter, QPen, QBrush, QConicalGradient,
-    QKeySequence, QAction, QIcon, QPixmap, QShortcut,
+    QFont, QColor, QPainter, QPen, QBrush,
+    QKeySequence, QIcon, QPixmap, QShortcut,
     QLinearGradient, QPainterPath, QFontDatabase,
 )
 
 import pyqtgraph as pg
 
-from ui.theme import Theme, apply_theme, get_palette, PALETTE
+from ui.theme import Theme, apply_theme, get_palette
+
+from config import UI_THRESHOLD_CRITICAL, UI_THRESHOLD_WARNING
 
 if TYPE_CHECKING:
     from database.db_manager import DatabaseManager
@@ -491,9 +493,38 @@ class MainWindow(QMainWindow):
         self._status_monitor_label = QLabel("  Monitoring: active")
         self._status_last_sample = QLabel("Last sample: --")
         self._status_overhead = QLabel("Overhead: -- CPU, -- MB  ")
+
+        # Theme toggle button
+        self._theme_btn = QPushButton("\u263e  Dark")
+        self._theme_btn.setProperty("class", "secondary")
+        self._theme_btn.setFixedHeight(26)
+        self._theme_btn.setFixedWidth(90)
+        self._theme_btn.setCursor(Qt.PointingHandCursor)
+        self._theme_btn.clicked.connect(self._toggle_theme)
+
         self._status_bar.addWidget(self._status_monitor_label)
         self._status_bar.addWidget(QLabel("  \u2502  "))
         self._status_bar.addWidget(self._status_last_sample)
+        self._status_bar.addPermanentWidget(self._theme_btn)
+
+        # Settings button
+        self._settings_btn = QPushButton("\u2699  Settings")
+        self._settings_btn.setProperty("class", "secondary")
+        self._settings_btn.setFixedHeight(26)
+        self._settings_btn.setFixedWidth(90)
+        self._settings_btn.setCursor(Qt.PointingHandCursor)
+        self._settings_btn.clicked.connect(self._show_settings_dialog)
+        self._status_bar.addPermanentWidget(self._settings_btn)
+
+        # About button
+        self._about_btn = QPushButton("\u2139  About")
+        self._about_btn.setProperty("class", "secondary")
+        self._about_btn.setFixedHeight(26)
+        self._about_btn.setFixedWidth(80)
+        self._about_btn.setCursor(Qt.PointingHandCursor)
+        self._about_btn.clicked.connect(self._show_about_dialog)
+        self._status_bar.addPermanentWidget(self._about_btn)
+
         self._status_bar.addPermanentWidget(self._status_overhead)
 
         # Keyboard shortcuts
@@ -501,7 +532,11 @@ class MainWindow(QMainWindow):
         QShortcut(QKeySequence("Ctrl+2"), self, lambda: self.tab_widget.setCurrentIndex(1))
         QShortcut(QKeySequence("Ctrl+3"), self, lambda: self.tab_widget.setCurrentIndex(2))
         QShortcut(QKeySequence("Ctrl+R"), self, self._generate_report)
+        QShortcut(QKeySequence("Ctrl+E"), self, self._export_data)
+        QShortcut(QKeySequence("Ctrl+T"), self, self._toggle_theme)
         QShortcut(QKeySequence("F5"), self, self._force_refresh)
+        QShortcut(QKeySequence("F1"), self, self._show_shortcuts_help)
+        QShortcut(QKeySequence("Ctrl+,"), self, self._show_settings_dialog)
 
         # Timers
         self.dashboard_timer = QTimer(self)
@@ -546,6 +581,280 @@ class MainWindow(QMainWindow):
             self._status_overhead.setText(f"Overhead: {cpu:.1f}% CPU, {mem:.0f} MB  ")
         except Exception:
             pass
+
+    def _toggle_theme(self):
+        """Switch between dark and light themes."""
+        global _current_theme
+        if _current_theme == Theme.DARK:
+            _current_theme = Theme.LIGHT
+            self._theme_btn.setText("\u2600  Light")
+        else:
+            _current_theme = Theme.DARK
+            self._theme_btn.setText("\u263e  Dark")
+        apply_theme(QApplication.instance(), _current_theme)
+
+        # Update chart backgrounds
+        if hasattr(self, "_chart_widget"):
+            p = get_palette(_current_theme)
+            self._chart_widget.setBackground(p["chart_bg"])
+            for plot in self._timeline_plots:
+                plot.getAxis("left").setPen(pg.mkPen(p["chart_grid"]))
+                plot.getAxis("left").setTextPen(pg.mkPen(p["text_dim"]))
+                plot.getAxis("bottom").setPen(pg.mkPen(p["chart_grid"]))
+                plot.getAxis("bottom").setTextPen(pg.mkPen(p["text_dim"]))
+
+        # Update sparkline colors
+        for card in (self.cpu_card, self.ram_card, self.disk_card, self.gpu_card):
+            card.update_sparkline_color()
+
+        # Update tray icon
+        if self._tray_icon is not None:
+            p = get_palette(_current_theme)
+            score = self._health_info.get("health_score", 100) if self._health_info else 100
+            color = p["green"] if score >= 70 else (p["yellow"] if score >= 40 else p["red"])
+            pix = QPixmap(64, 64)
+            pix.fill(QColor(color))
+            self._tray_icon.setIcon(QIcon(pix))
+
+        # Force redraw
+        self.update()
+        self.refresh_dashboard()
+        self.update_timeline()
+
+        # Update severity legend chips and column header
+        self._update_severity_chips()
+
+    def _update_severity_chips(self):
+        """Refresh severity legend chip colors and column header for current theme."""
+        p = get_palette(_current_theme)
+        sev_map = {"High": p["red"], "Medium": p["orange"], "Low": p["yellow"]}
+        for chip_list in (
+            getattr(self, "_dashboard_sev_chips", []),
+            getattr(self, "_insights_sev_chips", []),
+        ):
+            for chip in chip_list:
+                name = chip.property("sev_name")
+                color = sev_map.get(name, p["text"])
+                chip.setText(f"<span style='color:{color};'>\u25cf</span> {name}")
+        if hasattr(self, "_activity_col_header"):
+            self._activity_col_header.setStyleSheet(
+                f"color: {p['text_muted']}; padding: 4px 0; "
+                f"border-bottom: 1px solid {p['border']};"
+            )
+
+    def _show_shortcuts_help(self):
+        """Show a keyboard shortcuts help overlay."""
+        p = get_palette(_current_theme)
+        shortcuts = [
+            ("Ctrl+1", "Switch to Dashboard"),
+            ("Ctrl+2", "Switch to Timeline"),
+            ("Ctrl+3", "Switch to Insights"),
+            ("Ctrl+R", "Generate Report"),
+            ("Ctrl+E", "Export Data"),
+            ("Ctrl+T", "Toggle Dark/Light Theme"),
+            ("Ctrl+,", "Open Settings"),
+            ("F5", "Force Refresh All"),
+            ("F1", "Show This Help"),
+        ]
+        accent = p["accent"]
+        rows = "".join(
+            f"<tr><td style='padding:4px 16px 4px 8px; font-weight:bold; "
+            f"color:{accent};'>{key}</td>"
+            f"<td style='padding:4px 8px;'>{desc}</td></tr>"
+            for key, desc in shortcuts
+        )
+        html = (
+            f"<h2 style='color:{accent}'>Keyboard Shortcuts</h2>"
+            f"<table style='font-size:11pt;'>{rows}</table>"
+        )
+        msg = QMessageBox(self)
+        msg.setWindowTitle("Keyboard Shortcuts")
+        msg.setTextFormat(Qt.RichText)
+        msg.setText(html)
+        msg.exec()
+
+    def _show_settings_dialog(self):
+        """Open a Settings dialog to configure runtime parameters."""
+        import config as cfg
+        from PySide6.QtWidgets import (
+            QDialog, QDialogButtonBox, QSpinBox, QDoubleSpinBox,
+            QFormLayout, QTabWidget, QGroupBox,
+        )
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Settings")
+        dlg.setMinimumWidth(420)
+        layout = QVBoxLayout()
+
+        tabs = QTabWidget()
+
+        # ── Monitoring tab ──
+        mon_widget = QWidget()
+        mon_form = QFormLayout()
+
+        sampling_spin = QSpinBox()
+        sampling_spin.setRange(1, 60)
+        sampling_spin.setSuffix(" seconds")
+        sampling_spin.setValue(cfg.SAMPLING_INTERVAL_SECONDS)
+        mon_form.addRow("Collection Interval:", sampling_spin)
+
+        retention_spin = QSpinBox()
+        retention_spin.setRange(1, 365)
+        retention_spin.setSuffix(" days")
+        retention_spin.setValue(cfg.RETENTION_DAYS)
+        mon_form.addRow("Data Retention:", retention_spin)
+
+        cooldown_spin = QSpinBox()
+        cooldown_spin.setRange(10, 3600)
+        cooldown_spin.setSuffix(" seconds")
+        cooldown_spin.setValue(cfg.ANOMALY_COOLDOWN_SECONDS)
+        mon_form.addRow("Anomaly Cooldown:", cooldown_spin)
+
+        mon_widget.setLayout(mon_form)
+        tabs.addTab(mon_widget, "Monitoring")
+
+        # ── Detection tab ──
+        det_widget = QWidget()
+        det_form = QFormLayout()
+
+        score_thresh = QDoubleSpinBox()
+        score_thresh.setRange(0.05, 0.95)
+        score_thresh.setSingleStep(0.05)
+        score_thresh.setDecimals(2)
+        score_thresh.setValue(cfg.ANOMALY_SCORE_THRESHOLD)
+        det_form.addRow("Score Threshold:", score_thresh)
+
+        sev_high = QDoubleSpinBox()
+        sev_high.setRange(0.10, 1.0)
+        sev_high.setSingleStep(0.01)
+        sev_high.setDecimals(2)
+        sev_high.setValue(cfg.SEVERITY_HIGH)
+        det_form.addRow("Severity High (\u2265):", sev_high)
+
+        sev_med = QDoubleSpinBox()
+        sev_med.setRange(0.10, 1.0)
+        sev_med.setSingleStep(0.01)
+        sev_med.setDecimals(2)
+        sev_med.setValue(cfg.SEVERITY_MEDIUM)
+        det_form.addRow("Severity Medium (\u2265):", sev_med)
+
+        contam = QDoubleSpinBox()
+        contam.setRange(0.001, 0.20)
+        contam.setSingleStep(0.005)
+        contam.setDecimals(3)
+        contam.setValue(cfg.ANOMALY_CONTAMINATION)
+        det_form.addRow("IF Contamination:", contam)
+
+        det_widget.setLayout(det_form)
+        tabs.addTab(det_widget, "Detection")
+
+        # ── Thresholds tab ──
+        thr_widget = QWidget()
+        thr_form = QFormLayout()
+
+        disk_thresh = QDoubleSpinBox()
+        disk_thresh.setRange(50.0, 99.0)
+        disk_thresh.setSingleStep(1.0)
+        disk_thresh.setDecimals(1)
+        disk_thresh.setSuffix(" %")
+        disk_thresh.setValue(cfg.DISK_THRESHOLD_PERCENT)
+        thr_form.addRow("Disk Critical (predictive):", disk_thresh)
+
+        proc_top = QSpinBox()
+        proc_top.setRange(3, 50)
+        proc_top.setValue(cfg.PROCESS_TOP_N)
+        thr_form.addRow("Track Top N Processes:", proc_top)
+
+        proc_sigma = QDoubleSpinBox()
+        proc_sigma.setRange(1.0, 10.0)
+        proc_sigma.setSingleStep(0.5)
+        proc_sigma.setDecimals(1)
+        proc_sigma.setValue(cfg.PROCESS_SIGMA_THRESHOLD)
+        thr_form.addRow("Process \u03c3 Threshold:", proc_sigma)
+
+        thr_widget.setLayout(thr_form)
+        tabs.addTab(thr_widget, "Thresholds")
+
+        layout.addWidget(tabs)
+
+        # Note
+        note = QLabel(
+            "<i>Changes apply immediately to running session. "
+            "Restart the app to reset to defaults.</i>"
+        )
+        note.setWordWrap(True)
+        note.setStyleSheet("font-size: 8.5pt; padding: 4px;")
+        layout.addWidget(note)
+
+        btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btns.accepted.connect(dlg.accept)
+        btns.rejected.connect(dlg.reject)
+        layout.addWidget(btns)
+
+        dlg.setLayout(layout)
+
+        if dlg.exec() == QDialog.Accepted:
+            # Apply to runtime config module
+            cfg.SAMPLING_INTERVAL_SECONDS = sampling_spin.value()
+            cfg.RETENTION_DAYS = retention_spin.value()
+            cfg.ANOMALY_COOLDOWN_SECONDS = cooldown_spin.value()
+            cfg.ANOMALY_SCORE_THRESHOLD = score_thresh.value()
+            cfg.SEVERITY_HIGH = sev_high.value()
+            cfg.SEVERITY_MEDIUM = sev_med.value()
+            cfg.ANOMALY_CONTAMINATION = contam.value()
+            cfg.DISK_THRESHOLD_PERCENT = disk_thresh.value()
+            cfg.PROCESS_TOP_N = proc_top.value()
+            cfg.PROCESS_SIGMA_THRESHOLD = proc_sigma.value()
+
+            # Update dashboard timer interval
+            self.dashboard_timer.setInterval(cfg.SAMPLING_INTERVAL_SECONDS * 1000)
+            self.timeline_timer.setInterval(cfg.SAMPLING_INTERVAL_SECONDS * 1000)
+
+            # Update score tooltip with new thresholds
+            self.detail_score.setToolTip(
+                "Anomaly Score Breakdown:\n"
+                f"  \u2022 Isolation Forest: {cfg.ANOMALY_WEIGHT_ISO:.0%}\n"
+                f"  \u2022 Z-score aggregate: {cfg.ANOMALY_WEIGHT_Z:.0%}\n"
+                f"  \u2022 Trend/predictive risk: {cfg.ANOMALY_WEIGHT_TREND:.0%}\n"
+                f"  \u2022 Context-aware model: {cfg.ANOMALY_WEIGHT_CONTEXT:.0%}\n\n"
+                f"Score \u2265 {cfg.SEVERITY_HIGH} \u2192 High severity\n"
+                f"Score \u2265 {cfg.SEVERITY_MEDIUM} \u2192 Medium severity\n"
+                f"Score < {cfg.SEVERITY_MEDIUM} \u2192 Low severity"
+            )
+            logger.info("Settings updated: sampling=%ds, threshold=%.2f",
+                         cfg.SAMPLING_INTERVAL_SECONDS, cfg.ANOMALY_SCORE_THRESHOLD)
+
+    def _show_about_dialog(self):
+        """Show an About dialog with app version and system info."""
+        p = get_palette(_current_theme)
+        accent = p["accent"]
+        text_muted = p["text_muted"]
+        import platform
+        py_ver = platform.python_version()
+        os_name = platform.platform()
+        qt_ver = "unknown"
+        try:
+            from PySide6 import __version__ as qt_ver
+        except ImportError:
+            pass
+
+        html = (
+            f"<h2 style='color:{accent}'>System Insight Engine</h2>"
+            f"<p><b>Version:</b> 1.0.0</p>"
+            f"<p><b>Python:</b> {py_ver}</p>"
+            f"<p><b>PySide6:</b> {qt_ver}</p>"
+            f"<p><b>OS:</b> {os_name}</p>"
+            f"<hr>"
+            f"<p>A desktop application for real-time system health monitoring, "
+            f"anomaly detection, and predictive analysis.</p>"
+            f"<p style='color:{text_muted}; font-size:9pt;'>"
+            f"Built with PySide6, pyqtgraph, scikit-learn, and psutil.</p>"
+        )
+        msg = QMessageBox(self)
+        msg.setWindowTitle("About System Insight Engine")
+        msg.setTextFormat(Qt.RichText)
+        msg.setText(html)
+        msg.exec()
 
     # ── System tray / toast ──────────────────────────────────────────────
 
@@ -599,10 +908,33 @@ class MainWindow(QMainWindow):
         top_bar.addStretch()
         main_layout.addLayout(top_bar)
 
-        # ── Metric cards row ──
-        cards_layout = QHBoxLayout()
-        cards_layout.setSpacing(14)
-        self._dashboard_cards_layout = cards_layout
+        # ── Health gauge (left) + Metric cards (right) — single unified row ──
+        top_row = QHBoxLayout()
+        top_row.setSpacing(18)
+        self._dashboard_top_row = top_row
+
+        # Health gauge on the left
+        gauge_container = QVBoxLayout()
+        gauge_container.setAlignment(Qt.AlignCenter)
+        self.health_gauge = _HealthGauge()
+        self.health_gauge.setCursor(Qt.PointingHandCursor)
+        self.health_gauge.setToolTip("Click for health score breakdown")
+        self.health_gauge.mouseReleaseEvent = self._on_health_gauge_clicked
+        gauge_label = QLabel("System Health")
+        gauge_label.setAlignment(Qt.AlignCenter)
+        gauge_label.setProperty("class", "section-header")
+        gauge_container.addWidget(self.health_gauge, alignment=Qt.AlignCenter)
+        gauge_container.addWidget(gauge_label)
+        top_row.addLayout(gauge_container)
+
+        # Metric cards on the right
+        cards_layout = QVBoxLayout()
+        cards_layout.setSpacing(10)
+        self._dashboard_cards_layout_outer = cards_layout
+
+        cards_row = QHBoxLayout()
+        cards_row.setSpacing(14)
+        self._dashboard_cards_layout = cards_row
 
         self.cpu_card = _MetricCard("CPU")
         self.ram_card = _MetricCard("RAM")
@@ -610,23 +942,64 @@ class MainWindow(QMainWindow):
         self.gpu_card = _MetricCard("GPU")
 
         for card in (self.cpu_card, self.ram_card, self.disk_card, self.gpu_card):
-            cards_layout.addWidget(card, 1)
-        main_layout.addLayout(cards_layout)
+            cards_row.addWidget(card, 1)
+        cards_layout.addLayout(cards_row)
 
-        # ── Health gauge (left) + summary card (right) ──
+        # ── Disk partitions row (below cards, inside the top section) ──
+        self._disk_partitions_frame = QFrame()
+        self._disk_partitions_frame.setProperty("class", "card")
+        self._disk_partitions_layout = QHBoxLayout()
+        self._disk_partitions_layout.setContentsMargins(12, 6, 12, 6)
+        self._disk_partitions_layout.setSpacing(16)
+        disk_part_icon = QLabel("\U0001f4bf  Disk Partitions")
+        disk_part_icon.setProperty("class", "subtitle")
+        disk_part_icon.setStyleSheet("font-weight: bold; font-size: 9pt;")
+        self._disk_partitions_layout.addWidget(disk_part_icon)
+        self._disk_partition_labels: list = []
+        self._disk_partitions_frame.setLayout(self._disk_partitions_layout)
+        self._disk_partitions_frame.setVisible(False)
+        cards_layout.addWidget(self._disk_partitions_frame)
+
+        top_row.addLayout(cards_layout, stretch=1)
+        main_layout.addLayout(top_row)
+
+        # ── Recommendations card (promoted to right below health+cards) ──
+        rec_card = QFrame()
+        rec_card.setProperty("class", "rec-card")
+        rec_card.setGraphicsEffect(_shadow(blur=16, dy=3, alpha=35))
+        rec_layout = QVBoxLayout()
+        rec_layout.setSpacing(6)
+        rec_layout.setContentsMargins(14, 12, 14, 12)
+
+        rec_header = QLabel("\U0001f4a1  System Recommendations")
+        rec_header.setProperty("class", "section-header")
+        rec_layout.addWidget(rec_header)
+
+        self._rec_items_layout = QVBoxLayout()
+        self._rec_items_layout.setSpacing(4)
+
+        self._rec_label_1 = QLabel("\u2022  Monitoring system health\u2026")
+        self._rec_label_1.setWordWrap(True)
+        self._rec_label_1.setProperty("class", "subtitle")
+        self._rec_label_2 = QLabel("")
+        self._rec_label_2.setWordWrap(True)
+        self._rec_label_2.setProperty("class", "subtitle")
+        self._rec_label_3 = QLabel("")
+        self._rec_label_3.setWordWrap(True)
+        self._rec_label_3.setProperty("class", "subtitle")
+
+        self._rec_items_layout.addWidget(self._rec_label_1)
+        self._rec_items_layout.addWidget(self._rec_label_2)
+        self._rec_items_layout.addWidget(self._rec_label_3)
+        rec_layout.addLayout(self._rec_items_layout)
+
+        rec_card.setLayout(rec_layout)
+        main_layout.addWidget(rec_card)
+
+        # ── Summary card + Action buttons (horizontal) ──
         mid_layout = QHBoxLayout()
         mid_layout.setSpacing(18)
         self._dashboard_mid_layout = mid_layout
-
-        gauge_container = QVBoxLayout()
-        gauge_container.setAlignment(Qt.AlignCenter)
-        self.health_gauge = _HealthGauge()
-        gauge_label = QLabel("System Health")
-        gauge_label.setAlignment(Qt.AlignCenter)
-        gauge_label.setProperty("class", "section-header")
-        gauge_container.addWidget(self.health_gauge, alignment=Qt.AlignCenter)
-        gauge_container.addWidget(gauge_label)
-        mid_layout.addLayout(gauge_container)
 
         # Summary card
         summary_card = QFrame()
@@ -644,19 +1017,36 @@ class MainWindow(QMainWindow):
         self.health_reason_label.setWordWrap(True)
         self.health_reason_label.setProperty("class", "status-reason")
 
-        for lbl in (self.anomaly_today_label, self.anomaly_hour_label,
+        # Top processes table (top 5 by CPU)
+        self._top_procs_label = QLabel("")
+        self._top_procs_label.setTextFormat(Qt.RichText)
+        self._top_procs_label.setWordWrap(True)
+        self._top_procs_label.setStyleSheet("font-size: 9pt; padding: 2px 0;")
+
+        # Uptime & last reboot (promoted from footer)
+        boot_time = datetime.fromtimestamp(psutil.boot_time())
+        uptime = datetime.now() - boot_time
+        hours_up, remainder = divmod(int(uptime.total_seconds()), 3600)
+        mins_up = remainder // 60
+        self._uptime_label = QLabel(
+            f"\u23f1  Uptime: {hours_up}h {mins_up}m  \u2502  "
+            f"Last boot: {boot_time.strftime('%d %b %Y %H:%M')}"
+        )
+        self._uptime_label.setStyleSheet("font-size: 9.5pt; font-weight: 500;")
+
+        for lbl in (self._uptime_label, self.anomaly_today_label, self.anomaly_hour_label,
                      self.process_label, self.top_process_label,
                      self.health_reason_label):
             summary_layout.addWidget(lbl)
+        summary_layout.addWidget(self._top_procs_label)
 
         summary_card.setLayout(summary_layout)
         mid_layout.addWidget(summary_card, stretch=1)
-        main_layout.addLayout(mid_layout)
 
-        # ── Action buttons ──
-        btn_layout = QHBoxLayout()
+        # Action buttons (vertical stack)
+        btn_layout = QVBoxLayout()
         btn_layout.setAlignment(Qt.AlignCenter)
-        btn_layout.setSpacing(12)
+        btn_layout.setSpacing(10)
         self._dashboard_btn_layout = btn_layout
 
         self.report_btn = QPushButton("Generate Report  (Ctrl+R)")
@@ -665,14 +1055,16 @@ class MainWindow(QMainWindow):
         self.report_btn.clicked.connect(self._generate_report)
 
         self.export_btn = QPushButton("Export Data")
-        self.export_btn.setMinimumWidth(140)
+        self.export_btn.setMinimumWidth(220)
         self.export_btn.setMinimumHeight(38)
         self.export_btn.setProperty("class", "secondary")
         self.export_btn.clicked.connect(self._export_data)
 
         btn_layout.addWidget(self.report_btn)
         btn_layout.addWidget(self.export_btn)
-        main_layout.addLayout(btn_layout)
+        mid_layout.addLayout(btn_layout)
+
+        main_layout.addLayout(mid_layout)
 
         # ── Recent Activity section ──
         activity_card = QFrame()
@@ -683,16 +1075,36 @@ class MainWindow(QMainWindow):
         activity_layout.setContentsMargins(12, 12, 12, 12)
         self._dashboard_activity_layout = activity_layout
 
+        # Header row with severity legend
+        activity_header_row = QHBoxLayout()
         activity_header = QLabel("Recent Activity")
         activity_header.setProperty("class", "section-header")
-        activity_layout.addWidget(activity_header)
+        activity_header_row.addWidget(activity_header)
+        activity_header_row.addStretch()
+
+        # Severity legend chips
+        p = get_palette(_current_theme)
+        self._dashboard_sev_chips = []
+        for sev_name, sev_color in [("High", p["red"]), ("Medium", p["orange"]), ("Low", p["yellow"])]:
+            chip = QLabel(f"<span style='color:{sev_color};'>\u25cf</span> {sev_name}")
+            chip.setStyleSheet("font-size: 8.5pt; margin-left: 6px;")
+            chip.setProperty("sev_name", sev_name)
+            activity_header_row.addWidget(chip)
+            self._dashboard_sev_chips.append(chip)
+        activity_layout.addLayout(activity_header_row)
+
+        # Column header row
+        col_header = QLabel(
+            "  Severity  \u2502  Time                \u2502  Score    \u2502  Status"
+        )
+        col_header.setFont(_mono_font(8))
+        col_header.setStyleSheet(f"color: {p['text_muted']}; padding: 4px 0; border-bottom: 1px solid {p['border']};")
+        self._activity_col_header = col_header
+        activity_layout.addWidget(col_header)
 
         self._recent_activity_list = QListWidget()
-        # Allow the Recent Activity list to expand naturally when the window
-        # is resized instead of being constrained to a small fixed height.
         self._recent_activity_list.setMinimumHeight(120)
         self._recent_activity_list.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        p = get_palette(_current_theme)
         self._recent_activity_list.setStyleSheet(
             "QListWidget { border: none; background: transparent; }"
             f"QListWidget::item {{ padding: 8px 0; }}"
@@ -712,16 +1124,12 @@ class MainWindow(QMainWindow):
         import platform
         os_info = f"{platform.system()} {platform.release()}"
         py_info = platform.python_version()
-        boot_time = datetime.fromtimestamp(psutil.boot_time())
-        uptime = datetime.now() - boot_time
-        hours, remainder = divmod(int(uptime.total_seconds()), 3600)
-        mins = remainder // 60
 
         self._sys_os_label = QLabel(f"OS: {os_info}")
         self._sys_os_label.setProperty("class", "subtitle")
         self._sys_python_label = QLabel(f"Python: {py_info}")
         self._sys_python_label.setProperty("class", "subtitle")
-        self._sys_uptime_label = QLabel(f"Uptime: {hours}h {mins}m")
+        self._sys_uptime_label = QLabel(f"Uptime: {hours_up}h {mins_up}m")
         self._sys_uptime_label.setProperty("class", "subtitle")
         self._sys_cores_label = QLabel(f"Cores: {psutil.cpu_count(logical=True)}")
         self._sys_cores_label.setProperty("class", "subtitle")
@@ -738,40 +1146,6 @@ class MainWindow(QMainWindow):
 
         info_card.setLayout(info_layout)
         main_layout.addWidget(info_card)
-
-        # ── Recommendations card (fills empty space) ──
-        rec_card = QFrame()
-        rec_card.setProperty("class", "rec-card")
-        rec_card.setGraphicsEffect(_shadow(blur=16, dy=3, alpha=35))
-        rec_layout = QVBoxLayout()
-        rec_layout.setSpacing(6)
-        rec_layout.setContentsMargins(14, 12, 14, 12)
-
-        rec_header = QLabel("\U0001f4a1  System Recommendations")
-        rec_header.setProperty("class", "section-header")
-        rec_layout.addWidget(rec_header)
-
-        self._rec_items_layout = QVBoxLayout()
-        self._rec_items_layout.setSpacing(4)
-
-        # Placeholder items (refreshed dynamically)
-        self._rec_label_1 = QLabel("\u2022  Monitoring system health…")
-        self._rec_label_1.setWordWrap(True)
-        self._rec_label_1.setProperty("class", "subtitle")
-        self._rec_label_2 = QLabel("")
-        self._rec_label_2.setWordWrap(True)
-        self._rec_label_2.setProperty("class", "subtitle")
-        self._rec_label_3 = QLabel("")
-        self._rec_label_3.setWordWrap(True)
-        self._rec_label_3.setProperty("class", "subtitle")
-
-        self._rec_items_layout.addWidget(self._rec_label_1)
-        self._rec_items_layout.addWidget(self._rec_label_2)
-        self._rec_items_layout.addWidget(self._rec_label_3)
-        rec_layout.addLayout(self._rec_items_layout)
-
-        rec_card.setLayout(rec_layout)
-        main_layout.addWidget(rec_card)
 
         dashboard.setLayout(main_layout)
         self.tab_widget.addTab(dashboard, "Dashboard")
@@ -794,7 +1168,10 @@ class MainWindow(QMainWindow):
             # Contextual subtitles with capacity info
             total_ram_gb = psutil.virtual_memory().total / (1024**3)
             used_ram_gb = total_ram_gb * ram / 100
-            total_disk_gb = psutil.disk_usage('/').total / (1024**3)
+            try:
+                total_disk_gb = psutil.disk_usage('/').total / (1024**3)
+            except OSError:
+                total_disk_gb = psutil.disk_usage('C:\\').total / (1024**3)
             used_disk_gb = total_disk_gb * disk / 100
             cores = psutil.cpu_count(logical=True)
 
@@ -809,9 +1186,9 @@ class MainWindow(QMainWindow):
 
             # Color thresholds
             for val, card in [(cpu, self.cpu_card), (ram, self.ram_card), (disk, self.disk_card)]:
-                if val > 90:
+                if val > UI_THRESHOLD_CRITICAL:
                     card.set_color(p["red"])
-                elif val > 75:
+                elif val > UI_THRESHOLD_WARNING:
                     card.set_color(p["orange"])
                 else:
                     card.set_color(p["text"])
@@ -840,15 +1217,18 @@ class MainWindow(QMainWindow):
             else:
                 self.top_process_label.setText("Top Process: --")
 
+            # Populate top-5 processes table
+            self._refresh_top_processes()
+
             gpu_percent = metrics.get("gpu_percent")
             gpu_name = metrics.get("gpu_name")
 
             if gpu_percent is not None:
                 self.gpu_card.set_value(f"{gpu_percent:.1f}%", subtitle=gpu_name or "")
                 self.gpu_card.add_sparkline_value(gpu_percent)
-                if gpu_percent > 90:
+                if gpu_percent > UI_THRESHOLD_CRITICAL:
                     self.gpu_card.set_color(p["red"])
-                elif gpu_percent > 75:
+                elif gpu_percent > UI_THRESHOLD_WARNING:
                     self.gpu_card.set_color(p["orange"])
                 else:
                     self.gpu_card.set_color(p["text"])
@@ -868,9 +1248,192 @@ class MainWindow(QMainWindow):
             self.process_label.setText("Running Processes: --")
             self.top_process_label.setText("Top Process: --")
 
+        # Update uptime dynamically
+        try:
+            boot_time = datetime.fromtimestamp(psutil.boot_time())
+            uptime = datetime.now() - boot_time
+            hours_up, remainder = divmod(int(uptime.total_seconds()), 3600)
+            mins_up = remainder // 60
+            self._uptime_label.setText(
+                f"\u23f1  Uptime: {hours_up}h {mins_up}m  \u2502  "
+                f"Last boot: {boot_time.strftime('%d %b %Y %H:%M')}"
+            )
+            self._sys_uptime_label.setText(f"Uptime: {hours_up}h {mins_up}m")
+        except Exception:
+            pass
+
+        # Refresh disk partitions display
+        self._refresh_disk_partitions()
+
         self._refresh_anomaly_counts()
         self._refresh_recent_activity()
         self._refresh_recommendations()
+
+    def _refresh_top_processes(self):
+        """Populate top-5 processes table by CPU usage."""
+        try:
+            procs = []
+            for proc in psutil.process_iter(['name', 'cpu_percent', 'memory_info']):
+                try:
+                    info = proc.info
+                    cpu_p = info.get('cpu_percent') or 0
+                    mem_mb = (info.get('memory_info').rss / (1024 * 1024)) if info.get('memory_info') else 0
+                    name = info.get('name') or '?'
+                    procs.append((name, cpu_p, mem_mb))
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+
+            # Sort by CPU descending, take top 5
+            procs.sort(key=lambda x: x[1], reverse=True)
+            top5 = procs[:5]
+
+            if not top5:
+                self._top_procs_label.setText("")
+                return
+
+            p = get_palette(_current_theme)
+            text_muted = p["text_muted"]
+            rows_html = []
+            for name, cpu_p, mem_mb in top5:
+                short_name = (name[:20] + "\u2026") if len(name) > 20 else name
+                rows_html.append(
+                    f"<tr>"
+                    f"<td style='padding:1px 6px;'>{short_name}</td>"
+                    f"<td style='padding:1px 6px; text-align:right;'>{cpu_p:.1f}%</td>"
+                    f"<td style='padding:1px 6px; text-align:right; color:{text_muted};'>"
+                    f"{mem_mb:.0f} MB</td>"
+                    f"</tr>"
+                )
+
+            header_color = p["accent"]
+            html = (
+                f"<table style='font-size:8.5pt; width:100%;'>"
+                f"<tr style='color:{header_color}; font-weight:bold;'>"
+                f"<td style='padding:1px 6px;'>Process</td>"
+                f"<td style='padding:1px 6px; text-align:right;'>CPU</td>"
+                f"<td style='padding:1px 6px; text-align:right;'>RAM</td></tr>"
+                + "".join(rows_html)
+                + "</table>"
+            )
+            self._top_procs_label.setText(html)
+        except Exception:
+            self._top_procs_label.setText("")
+
+    def _refresh_disk_partitions(self):
+        """Populate disk partition bars from live psutil data."""
+        try:
+            partitions = []
+            for part in psutil.disk_partitions(all=False):
+                if 'cdrom' in part.opts or part.fstype == '':
+                    continue
+                try:
+                    usage = psutil.disk_usage(part.mountpoint)
+                    partitions.append({
+                        'mountpoint': part.mountpoint,
+                        'total_gb': usage.total / (1024 ** 3),
+                        'used_gb': usage.used / (1024 ** 3),
+                        'percent': usage.percent,
+                    })
+                except (PermissionError, OSError):
+                    continue
+
+            if len(partitions) <= 1:
+                self._disk_partitions_frame.setVisible(False)
+                return
+
+            self._disk_partitions_frame.setVisible(True)
+            p = get_palette(_current_theme)
+
+            # Clear old partition labels
+            for lbl in self._disk_partition_labels:
+                self._disk_partitions_layout.removeWidget(lbl)
+                lbl.deleteLater()
+            self._disk_partition_labels.clear()
+
+            text_muted = p['text_muted']
+            for part in partitions:
+                pct = part['percent']
+                color = p['red'] if pct > UI_THRESHOLD_CRITICAL else (p['orange'] if pct > UI_THRESHOLD_WARNING else p['green'])
+                text = (
+                    f"<span style='font-weight:bold;'>{part['mountpoint']}</span> "
+                    f"<span style='color:{color};'>{pct:.1f}%</span> "
+                    f"<span style='color:{text_muted};'>({part['used_gb']:.1f} / {part['total_gb']:.1f} GB)</span>"
+                )
+                lbl = QLabel(text)
+                lbl.setStyleSheet("font-size: 9pt;")
+                self._disk_partitions_layout.addWidget(lbl)
+                self._disk_partition_labels.append(lbl)
+
+            # Add stretch at end
+            spacer = QLabel("")
+            self._disk_partitions_layout.addWidget(spacer, stretch=1)
+            self._disk_partition_labels.append(spacer)
+
+        except Exception:
+            self._disk_partitions_frame.setVisible(False)
+
+    def _on_health_gauge_clicked(self, event):
+        """Show health score breakdown dialog when gauge is clicked."""
+        info = self._health_info
+        if not info:
+            QMessageBox.information(self, "Health Breakdown", "No health data available yet.")
+            return
+
+        p = get_palette(_current_theme)
+        accent = p["accent"]
+        text_muted = p["text_muted"]
+        red = p["red"]
+        orange = p["orange"]
+        score = info.get("health_score", 100)
+        status = info.get("status", "Stable")
+        reason = info.get("reason", "system operating normally")
+        bd = info.get("breakdown", {})
+
+        lines = [f"<h2 style='color:{accent}'>Health Score: {score:.0f}/100 ({status})</h2>"]
+        lines.append(f"<p>{reason}</p><hr>")
+
+        if bd:
+            lines.append("<h3>Component Scores</h3><table style='font-size:11pt; width:100%'>")
+            component_icons = {"cpu": "\U0001f9e0 CPU", "ram": "\U0001f4be RAM",
+                               "disk": "\U0001f4bf Disk", "gpu": "\u26a1 GPU"}
+            component_colors = {"cpu": p["card_cpu"], "ram": p["card_ram"],
+                                "disk": p["card_disk"], "gpu": p["card_gpu"]}
+            for key in ["cpu", "ram", "disk", "gpu"]:
+                entry = bd.get(key)
+                if entry:
+                    sub = entry.get("sub_score", 0)
+                    pct = entry.get("pct", 0)
+                    weight = entry.get("weight", 0)
+                    color = component_colors.get(key, p["text"])
+                    bar_pct = int(sub)
+                    spaces = '&nbsp;' * max(1, bar_pct // 5)
+                    lines.append(
+                        f"<tr><td style='color:{color}; font-weight:bold; padding:4px 8px;'>"
+                        f"{component_icons.get(key, key)}</td>"
+                        f"<td style='padding:4px 8px;'>{sub:.0f}/100</td>"
+                        f"<td style='padding:4px 8px; color:{text_muted};'>"
+                        f"({pct:.0f}% used, weight {weight:.0%})</td>"
+                        f"<td style='padding:4px 8px;'>"
+                        f"<span style='background:{color}; padding:2px; border-radius:2px;'>"
+                        f"{spaces}</span></td></tr>"
+                    )
+            lines.append("</table>")
+
+            anom_pen = bd.get("anomaly_penalty", 0)
+            proc_pen = bd.get("process_penalty", 0)
+            if anom_pen > 0 or proc_pen > 0:
+                lines.append("<h3>Penalties</h3><ul>")
+                if anom_pen > 0:
+                    lines.append(f"<li style='color:{red}'>Anomaly penalty: -{anom_pen:.1f}</li>")
+                if proc_pen > 0:
+                    lines.append(f"<li style='color:{orange}'>Process penalty: -{proc_pen:.1f}</li>")
+                lines.append("</ul>")
+
+        msg = QMessageBox(self)
+        msg.setWindowTitle("Health Score Breakdown")
+        msg.setTextFormat(Qt.RichText)
+        msg.setText("".join(lines))
+        msg.exec()
 
     def _refresh_recommendations(self):
         """Build top-3 actionable recommendations based on current state."""
@@ -890,11 +1453,11 @@ class MainWindow(QMainWindow):
             ram = latest.get("ram_percent", 0) or 0
             disk_v = latest.get("disk_percent", 0) or 0
 
-            if disk_v > 85:
+            if disk_v > UI_THRESHOLD_CRITICAL - 5:
                 recs.append(f"\u26a0  Disk at {disk_v:.0f}% — Consider cleaning temp files or archiving data.")
-            if ram > 80:
+            if ram > UI_THRESHOLD_WARNING + 5:
                 recs.append(f"\u26a0  RAM at {ram:.0f}% — Close unused applications to free memory.")
-            if cpu > 80:
+            if cpu > UI_THRESHOLD_WARNING + 5:
                 recs.append(f"\u26a0  CPU at {cpu:.0f}% — Check for runaway processes in Task Manager.")
 
         # Anomaly-based recs
@@ -952,13 +1515,18 @@ class MainWindow(QMainWindow):
                 ts = a.get("timestamp", "")
                 sev = a.get("severity", "Low")
                 score = a.get("anomaly_score", 0)
+                status = a.get("status", "active")
                 try:
                     dt = datetime.fromisoformat(ts)
                     ts_str = dt.strftime("%d %b %H:%M:%S")
                 except Exception:
                     ts_str = ts[:19]
                 color = sev_colors.get(sev, p["text_dim"])
-                item = QListWidgetItem(f"  {sev:<6}  |  {ts_str}  |  score {score:.3f}")
+                status_icon = {"active": "\u26a0", "acknowledged": "\u2714",
+                               "snoozed": "\u23f8", "dismissed": "\u2716"}.get(status, "\u2022")
+                item = QListWidgetItem(
+                    f"  {sev:<6}  \u2502  {ts_str}  \u2502  {score:.3f}  \u2502  {status_icon} {status}"
+                )
                 item.setForeground(QColor(color))
                 item.setFont(_mono_font(9))
                 item.setSizeHint(QSize(1, 30))
@@ -1127,38 +1695,144 @@ class MainWindow(QMainWindow):
         if not self.database_manager:
             QMessageBox.warning(self, "Export", "No database connected.")
             return
+
+        # ── Export pre-dialog ──
+        from PySide6.QtWidgets import QDialog, QDialogButtonBox, QSpinBox, QCheckBox, QGroupBox, QRadioButton
+
+        dlg = QDialog(self)
+        dlg.setWindowTitle("Export Data")
+        dlg.setMinimumWidth(400)
+        dlg_layout = QVBoxLayout()
+        dlg_layout.setSpacing(12)
+
+        # Format selection
+        fmt_group = QGroupBox("Export Format")
+        fmt_layout = QHBoxLayout()
+        self._export_json_radio = QRadioButton("JSON")
+        self._export_csv_radio = QRadioButton("CSV")
+        self._export_json_radio.setChecked(True)
+        fmt_layout.addWidget(self._export_json_radio)
+        fmt_layout.addWidget(self._export_csv_radio)
+        fmt_group.setLayout(fmt_layout)
+        dlg_layout.addWidget(fmt_group)
+
+        # Date range
+        range_group = QGroupBox("Data Range")
+        range_layout = QHBoxLayout()
+        range_label = QLabel("Last")
+        self._export_days_spin = QSpinBox()
+        self._export_days_spin.setRange(1, 365)
+        self._export_days_spin.setValue(7)
+        range_days_label = QLabel("days")
+        range_layout.addWidget(range_label)
+        range_layout.addWidget(self._export_days_spin)
+        range_layout.addWidget(range_days_label)
+        range_layout.addStretch()
+        range_group.setLayout(range_layout)
+        dlg_layout.addWidget(range_group)
+
+        # Data selection
+        data_group = QGroupBox("Include")
+        data_layout = QVBoxLayout()
+        self._export_metrics_cb = QCheckBox("System Metrics")
+        self._export_metrics_cb.setChecked(True)
+        self._export_anomalies_cb = QCheckBox("Anomalies")
+        self._export_anomalies_cb.setChecked(True)
+        self._export_baselines_cb = QCheckBox("Process Baselines")
+        self._export_baselines_cb.setChecked(False)
+        data_layout.addWidget(self._export_metrics_cb)
+        data_layout.addWidget(self._export_anomalies_cb)
+        data_layout.addWidget(self._export_baselines_cb)
+        data_group.setLayout(data_layout)
+        dlg_layout.addWidget(data_group)
+
+        # Buttons
+        btn_box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        btn_box.accepted.connect(dlg.accept)
+        btn_box.rejected.connect(dlg.reject)
+        dlg_layout.addWidget(btn_box)
+
+        dlg.setLayout(dlg_layout)
+        if dlg.exec() != QDialog.Accepted:
+            return
+
+        # Gather export parameters
+        use_csv = self._export_csv_radio.isChecked()
+        days = self._export_days_spin.value()
+        include_metrics = self._export_metrics_cb.isChecked()
+        include_anomalies = self._export_anomalies_cb.isChecked()
+        include_baselines = self._export_baselines_cb.isChecked()
+        ext = "csv" if use_csv else "json"
+
         path, _ = QFileDialog.getSaveFileName(
-            self, "Export Data", str(Path.home() / "system_insight_export"),
-            "JSON Files (*.json);;CSV Files (*.csv)",
+            self, "Export Data", str(Path.home() / f"system_insight_export.{ext}"),
+            f"{'CSV' if use_csv else 'JSON'} Files (*.{ext})",
         )
         if not path:
             return
+
         try:
-            metrics = self.database_manager.get_recent_metrics(limit=5000)
-            anomalies = self.database_manager.get_recent_anomalies(limit=1000)
-            if path.endswith(".csv"):
-                with open(path, "w", newline="", encoding="utf-8") as f:
-                    if metrics:
+            cutoff = (datetime.now() - timedelta(days=days)).isoformat()
+            now_iso = datetime.now().isoformat()
+
+            metrics = []
+            anomalies = []
+            baselines = []
+
+            if include_metrics:
+                all_metrics = self.database_manager.get_recent_metrics(limit=999999)
+                metrics = [m for m in all_metrics if m.get("timestamp", "") >= cutoff]
+            if include_anomalies:
+                anomalies = self.database_manager.get_anomalies_in_range(cutoff, now_iso)
+            if include_baselines:
+                baselines = self.database_manager.get_all_process_baselines()
+
+            if use_csv:
+                if metrics:
+                    with open(path, "w", newline="", encoding="utf-8") as f:
                         writer = csv.DictWriter(f, fieldnames=list(metrics[0].keys()))
                         writer.writeheader()
                         writer.writerows(metrics)
-                anom_path = path.replace(".csv", "_anomalies.csv")
                 if anomalies:
+                    anom_path = path.replace(".csv", "_anomalies.csv")
                     with open(anom_path, "w", newline="", encoding="utf-8") as f:
                         writer = csv.DictWriter(f, fieldnames=list(anomalies[0].keys()))
                         writer.writeheader()
                         writer.writerows(anomalies)
+                if baselines:
+                    base_path = path.replace(".csv", "_baselines.csv")
+                    with open(base_path, "w", newline="", encoding="utf-8") as f:
+                        writer = csv.DictWriter(f, fieldnames=list(baselines[0].keys()))
+                        writer.writeheader()
+                        writer.writerows(baselines)
             else:
                 data = {
                     "exported_at": datetime.now().isoformat(),
-                    "metrics_count": len(metrics),
-                    "anomalies_count": len(anomalies),
-                    "metrics": metrics,
-                    "anomalies": anomalies,
+                    "date_range_days": days,
                 }
+                if include_metrics:
+                    data["metrics_count"] = len(metrics)
+                    data["metrics"] = metrics
+                if include_anomalies:
+                    data["anomalies_count"] = len(anomalies)
+                    data["anomalies"] = anomalies
+                if include_baselines:
+                    data["baselines_count"] = len(baselines)
+                    data["baselines"] = baselines
                 with open(path, "w", encoding="utf-8") as f:
                     json.dump(data, f, indent=2, default=str)
-            QMessageBox.information(self, "Export Complete", f"Data exported to:\n{path}")
+
+            summary_parts = []
+            if metrics:
+                summary_parts.append(f"{len(metrics)} metrics")
+            if anomalies:
+                summary_parts.append(f"{len(anomalies)} anomalies")
+            if baselines:
+                summary_parts.append(f"{len(baselines)} baselines")
+            QMessageBox.information(
+                self, "Export Complete",
+                f"Exported {', '.join(summary_parts)} ({days} days) to:\n{path}"
+            )
         except Exception as exc:
             QMessageBox.warning(self, "Export Error", str(exc))
 
@@ -1239,7 +1913,7 @@ class MainWindow(QMainWindow):
             left_ax.setTextPen(pg.mkPen(p["text_dim"]))
             left_ax.setWidth(38)
             left_ax.setTicks([
-                [(v, f"{v}") for v in (0, 25, 50, 75, 100)],  # major
+                [(v, f"{v}%") for v in (0, 25, 50, 75, 100)],  # major — with % units
             ])
             bottom_ax = plot.getAxis("bottom")
             bottom_ax.setPen(pg.mkPen(p["chart_grid"]))
@@ -1258,7 +1932,7 @@ class MainWindow(QMainWindow):
             fill_color = QColor(color)
             fill_color.setAlpha(35)
             curve = plot.plot(
-                pen=pg.mkPen(color, width=2),
+                pen=pg.mkPen(color, width=3),
                 fillLevel=0,
                 fillBrush=pg.mkBrush(fill_color),
             )
@@ -1270,8 +1944,12 @@ class MainWindow(QMainWindow):
             plot.addItem(scatter)
 
             # ── Threshold lines (warning @ 75 %, critical @ 90 %) ──
-            warn_pen = pg.mkPen(QColor(p["yellow"]).darker(120), width=1, style=Qt.DashLine)
-            crit_pen = pg.mkPen(QColor(p["red"]).darker(120), width=1, style=Qt.DashLine)
+            warn_color = QColor(p["yellow"])
+            warn_color.setAlpha(100)
+            crit_color = QColor(p["red"])
+            crit_color.setAlpha(100)
+            warn_pen = pg.mkPen(warn_color, width=1, style=Qt.DashDotLine)
+            crit_pen = pg.mkPen(crit_color, width=1, style=Qt.DashDotLine)
             warn_line = pg.InfiniteLine(
                 pos=75, angle=0, movable=False, pen=warn_pen,
                 label="  warning 75 %",
@@ -1714,10 +2392,13 @@ class MainWindow(QMainWindow):
 
         # Severity legend
         p = get_palette(_current_theme)
+        self._insights_sev_chips = []
         for sev_name, sev_color in [("High", p["red"]), ("Medium", p["orange"]), ("Low", p["yellow"])]:
             dot = QLabel(f"<span style='color:{sev_color};'>\u25cf</span> {sev_name}")
             dot.setStyleSheet("font-size: 8.5pt;")
+            dot.setProperty("sev_name", sev_name)
             filter_bar.addWidget(dot)
+            self._insights_sev_chips.append(dot)
 
         left_layout.addLayout(filter_bar)
 
@@ -1767,6 +2448,18 @@ class MainWindow(QMainWindow):
         self.detail_severity.setStyleSheet("font-size: 10pt; font-weight: bold;")
         self.detail_score = QLabel("Score: —")
         self.detail_score.setStyleSheet("font-size: 10pt;")
+        # Score explanation tooltip
+        self.detail_score.setToolTip(
+            "Anomaly Score Breakdown:\n"
+            "  \u2022 Isolation Forest: 40%\n"
+            "  \u2022 Z-score aggregate: 25%\n"
+            "  \u2022 Trend/predictive risk: 15%\n"
+            "  \u2022 Context-aware model: 20%\n\n"
+            "Score \u2265 0.62 \u2192 High severity\n"
+            "Score \u2265 0.45 \u2192 Medium severity\n"
+            "Score < 0.45 \u2192 Low severity"
+        )
+        self.detail_score.setCursor(Qt.WhatsThisCursor)
         sev_score_row.addWidget(self.detail_severity)
         sev_score_row.addStretch()
         sev_score_row.addWidget(self.detail_score)
@@ -1937,13 +2630,13 @@ class MainWindow(QMainWindow):
         except Exception:
             anomalies = []
 
+        # Filter out dismissed anomalies
+        anomalies = [a for a in anomalies if a.get("status", "active") != "dismissed"]
+
         # Apply severity filter
         active_filter = self._severity_filter.currentText() if hasattr(self, "_severity_filter") else "All Severities"
         if active_filter != "All Severities":
             anomalies = [a for a in anomalies if a.get("severity") == active_filter]
-
-        # Store for action buttons
-        self._displayed_anomalies = anomalies
 
         # Incident correlation
         try:
@@ -1961,7 +2654,30 @@ class MainWindow(QMainWindow):
         except Exception:
             self.incident_summary_label.setVisible(False)
 
+        # Group by date and insert date separator headers
+        p = get_palette(_current_theme)
+        last_date = None
         for a in anomalies:
+            ts = a.get("timestamp", "")
+            try:
+                dt = datetime.fromisoformat(ts)
+                date_key = dt.strftime("%Y-%m-%d")
+                date_display = dt.strftime("%A, %d %b %Y")
+            except Exception:
+                date_key = "unknown"
+                date_display = "Unknown Date"
+
+            if date_key != last_date:
+                # Insert date separator
+                sep_item = QListWidgetItem(f"  \u2500\u2500\u2500  {date_display}  \u2500\u2500\u2500")
+                sep_item.setFlags(Qt.NoItemFlags)  # not selectable
+                sep_item.setForeground(QColor(p["text_muted"]))
+                sep_item.setFont(_ui_font(8, bold=True))
+                sep_item.setSizeHint(QSize(0, 28))
+                sep_item.setBackground(QColor(p["bg_surface_2"]))
+                self.anomaly_list.addItem(sep_item)
+                last_date = date_key
+
             item = QListWidgetItem()
             item.setData(Qt.UserRole, a)
             item.setSizeHint(QSize(0, 52))
@@ -1983,7 +2699,10 @@ class MainWindow(QMainWindow):
         if not a:
             return
 
-        # Enable action buttons
+        # Reset and enable action buttons
+        self._btn_acknowledge.setText("\u2714  Acknowledge")
+        self._btn_snooze.setText("\u23f0  Snooze 1h")
+        self._btn_dismiss.setText("\u2716  Dismiss")
         self._btn_acknowledge.setEnabled(True)
         self._btn_snooze.setEnabled(True)
         self._btn_dismiss.setEnabled(True)
@@ -2050,17 +2769,17 @@ class MainWindow(QMainWindow):
         disk_v = metrics.get("disk_percent", 0)
         gpu = metrics.get("gpu_percent")
 
-        if cpu > 90:
+        if cpu > UI_THRESHOLD_CRITICAL:
             parts.append(f"CPU at {cpu:.0f}% (critical)")
-        elif cpu > 75:
+        elif cpu > UI_THRESHOLD_WARNING:
             parts.append(f"CPU elevated at {cpu:.0f}%")
-        if ram > 90:
+        if ram > UI_THRESHOLD_CRITICAL:
             parts.append(f"RAM at {ram:.0f}% (critical)")
-        elif ram > 80:
+        elif ram > UI_THRESHOLD_WARNING + 5:
             parts.append(f"RAM elevated at {ram:.0f}%")
-        if disk_v > 90:
+        if disk_v > UI_THRESHOLD_CRITICAL:
             parts.append(f"Disk at {disk_v:.0f}% (near full)")
-        if gpu is not None and gpu > 90:
+        if gpu is not None and gpu > UI_THRESHOLD_CRITICAL:
             parts.append(f"GPU at {gpu:.0f}% (heavy load)")
 
         if parts:
@@ -2085,24 +2804,65 @@ class MainWindow(QMainWindow):
             result = analyzer.interpret(z_list)
 
             contributors = result.get("contributors", [])
-            rc_lines = []
-            for c in contributors:
-                z = c.get("z", 0)
-                pct = c.get("contribution_pct", 0)
-                metric = c.get("metric", "?")
-                level = c.get("level", "")
-                bar_len = int(min(20, pct / 5))
-                bar = "\u2588" * bar_len + "\u2591" * (20 - bar_len)
-                rc_lines.append(f"  {metric:<18s}  z={z:+.2f}  ({pct:.0f}%)  {bar}  [{level}]")
-            if rc_lines:
-                self.detail_rootcause.setText("Contributors (ranked):\n" + "\n".join(rc_lines))
+            p = get_palette(_current_theme)
+            metric_colors = {
+                "cpu_percent": p["card_cpu"], "ram_percent": p["card_ram"],
+                "disk_percent": p["card_disk"], "gpu_percent": p["card_gpu"],
+                "process_count": p["purple"],
+            }
+
+            if contributors:
+                html_lines = [
+                    "<div style='font-size:10pt; line-height:2.0;'>"
+                    "<b>Contributors (ranked by impact):</b><br>"
+                ]
+                for c in contributors:
+                    z = c.get("z", 0)
+                    pct = c.get("contribution_pct", 0)
+                    metric = c.get("metric", "?")
+                    level = c.get("level", "")
+                    bar_width = int(min(200, max(8, pct * 2)))
+                    color = metric_colors.get(metric, p["accent"])
+                    level_color = (p["red"] if "critical" in level.lower()
+                                   else p["orange"] if "elevated" in level.lower()
+                                   else p["green"])
+                    # Nicer metric name
+                    display_name = metric.replace("_percent", "").replace("_count", "s").upper()
+                    text_color = p["text"]
+                    text_muted = p["text_muted"]
+                    html_lines.append(
+                        f"<div style='margin:3px 0;'>"
+                        f"<span style='display:inline-block; min-width:90px; font-weight:bold; "
+                        f"color:{color};'>{display_name}</span> "
+                        f"<span style='display:inline-block; background:{color}; "
+                        f"height:16px; width:{bar_width}px; border-radius:4px; "
+                        f"vertical-align:middle;'></span> "
+                        f"<span style='color:{text_color};'>{pct:.0f}%</span> "
+                        f"<span style='color:{text_muted};'>(z={z:+.2f})</span> "
+                        f"<span style='color:{level_color}; font-size:9pt;'>[{level}]</span>"
+                        f"</div>"
+                    )
+                html_lines.append("</div>")
+                self.detail_rootcause.setTextFormat(Qt.RichText)
+                self.detail_rootcause.setText("".join(html_lines))
             else:
+                self.detail_rootcause.setTextFormat(Qt.PlainText)
                 self.detail_rootcause.setText("No significant contributors found.")
 
             actions = result.get("actions", [])
-            action_lines = [f"  \u25b8 {a}" for a in actions]
-            self.detail_suggested.setText("\n".join(action_lines) if action_lines else "No action required.")
+            if actions:
+                action_html = "<div style='font-size:10pt; line-height:1.8;'>"
+                for i, a in enumerate(actions):
+                    icon = "\U0001f534" if i == 0 else ("\U0001f7e0" if i == 1 else "\U0001f7e2")
+                    action_html += f"{icon}  {a}<br>"
+                action_html += "</div>"
+                self.detail_suggested.setTextFormat(Qt.RichText)
+                self.detail_suggested.setText(action_html)
+            else:
+                self.detail_suggested.setTextFormat(Qt.PlainText)
+                self.detail_suggested.setText("No action required.")
         except Exception as exc:
+            self.detail_rootcause.setTextFormat(Qt.PlainText)
             self.detail_rootcause.setText(f"Error: {exc}")
             self.detail_suggested.setText("")
 
@@ -2112,28 +2872,71 @@ class MainWindow(QMainWindow):
             return
         try:
             from analysis.predictive import estimate_time_to_threshold, detect_memory_leak
+            p = get_palette(_current_theme)
+            text_muted = p["text_muted"]
+            clr_red = p["red"]
+            clr_orange = p["orange"]
+            clr_green = p["green"]
             disk_info = estimate_time_to_threshold(self.database_manager)
-            lines = []
+            html_lines = ["<div style='font-size:10pt; line-height:1.8;'>"]
+
             h = disk_info.get("hours_until_threshold")
             if h is not None:
-                lines.append(f"Disk: ~{h:.1f} hours to {disk_info.get('current', '?')}% \u2192 95%  "
-                             f"(R\u00b2={disk_info.get('r_squared', 0):.2f})")
+                current_pct = disk_info.get('current', '?')
+                r2 = disk_info.get('r_squared', 0)
+                # Plain language first
+                days = h / 24
+                if days < 1:
+                    time_str = f"approximately {h:.0f} hours"
+                elif days < 7:
+                    time_str = f"approximately {days:.1f} days"
+                else:
+                    time_str = f"approximately {days:.0f} days"
+                urgency_color = clr_red if h < 48 else (clr_orange if h < 168 else clr_green)
+                html_lines.append(
+                    f"<b style='color:{urgency_color};'>\U0001f4bf Disk will reach critical 95% "
+                    f"in {time_str}</b><br>"
+                    f"<span style='color:{text_muted}; font-size:9pt;'>"
+                    f"Currently at {current_pct}% \u2192 95% in ~{h:.1f}h "
+                    f"(R\u00b2={r2:.2f})</span><br>"
+                )
             else:
-                lines.append("Disk: no upward trend detected.")
+                html_lines.append(
+                    f"<span style='color:{clr_green};'>\u2705 Disk: no upward trend detected</span><br>"
+                )
 
             rows = self.database_manager.get_recent_metrics(limit=600)
             ram_series = [r.get("ram_percent") or 0 for r in rows]
             mem_info = detect_memory_leak(ram_series)
             if mem_info.get("leak_detected"):
                 est = mem_info.get("estimated_hours_to_critical")
-                lines.append(
-                    f"Memory leak suspected (slope={mem_info.get('avg_slope', 0):.4f}/sample). "
-                    + (f"~{est:.1f}h to critical." if est else "")
-                )
+                slope = mem_info.get('avg_slope', 0)
+                if est:
+                    days_mem = est / 24
+                    time_str_mem = (f"~{est:.0f} hours" if days_mem < 1
+                                    else f"~{days_mem:.1f} days")
+                    html_lines.append(
+                        f"<br><b style='color:{clr_red};'>\u26a0 Memory leak suspected!</b> "
+                        f"RAM may reach critical levels in {time_str_mem}<br>"
+                        f"<span style='color:{text_muted}; font-size:9pt;'>"
+                        f"Slope: {slope:.4f}%/sample</span>"
+                    )
+                else:
+                    html_lines.append(
+                        f"<br><b style='color:{clr_orange};'>\u26a0 Memory leak pattern detected</b> "
+                        f"<span style='color:{text_muted}; font-size:9pt;'>"
+                        f"(slope={slope:.4f}%/sample)</span>"
+                    )
             else:
-                lines.append("Memory: no leak pattern detected.")
-            self.detail_forecast.setText("\n".join(lines))
+                html_lines.append(
+                    f"<span style='color:{clr_green};'>\u2705 Memory: no leak pattern detected</span>"
+                )
+
+            html_lines.append("</div>")
+            self.detail_forecast.setTextFormat(Qt.RichText)
+            self.detail_forecast.setText("".join(html_lines))
         except Exception as exc:
+            self.detail_forecast.setTextFormat(Qt.PlainText)
             self.detail_forecast.setText(f"Error: {exc}")
 
     def _populate_process_anomalies(self):
@@ -2159,43 +2962,71 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Anomaly action handlers
     # ------------------------------------------------------------------
-    def _on_acknowledge(self):
-        if not hasattr(self, "_selected_anomaly") or not self._selected_anomaly:
-            return
-        self._btn_acknowledge.setText("Acknowledged ✓")
+    def _reset_detail_panel(self):
+        """Reset the Insights detail panel to default empty state."""
+        self.detail_timestamp.setText("\u23f0  —")
+        self.detail_severity.setText("Severity: —")
+        self.detail_score.setText("Score: —")
+        self.detail_description.setText("")
+        for lbl, txt in [
+            (self.detail_cpu, "CPU: N/A"), (self.detail_ram, "RAM: N/A"),
+            (self.detail_disk, "Disk: N/A"), (self.detail_gpu, "GPU: N/A"),
+            (self.detail_process_count, "Process Count: N/A"),
+            (self.detail_top_process, "Top Process: N/A"),
+        ]:
+            lbl.setText(txt)
+        self.detail_rootcause.setTextFormat(Qt.PlainText)
+        self.detail_rootcause.setText("Select an anomaly to analyze root cause.")
+        self.detail_forecast.setTextFormat(Qt.PlainText)
+        self.detail_forecast.setText("N/A")
+        self.detail_suggested.setTextFormat(Qt.PlainText)
+        self.detail_suggested.setText("No actions required.")
+        self.detail_proc_anomalies.setText("N/A")
+        self._btn_acknowledge.setText("\u2714  Acknowledge")
+        self._btn_snooze.setText("\u23f0  Snooze 1h")
+        self._btn_dismiss.setText("\u2716  Dismiss")
         self._btn_acknowledge.setEnabled(False)
         self._btn_snooze.setEnabled(False)
         self._btn_dismiss.setEnabled(False)
-        # Persist state if DB is available
+
+    def _on_acknowledge(self):
+        if not hasattr(self, "_selected_anomaly") or not self._selected_anomaly:
+            return
+        self._btn_acknowledge.setText("Acknowledged \u2714")
+        self._btn_acknowledge.setEnabled(False)
+        self._btn_snooze.setEnabled(False)
+        self._btn_dismiss.setEnabled(False)
         a = self._selected_anomaly
         if self.database_manager:
             try:
-                self.database_manager.execute(
-                    "UPDATE anomalies SET status = ? WHERE id = ?",
-                    ("acknowledged", a.get("id")),
-                )
+                self.database_manager.update_anomaly_status(a.get("id"), "acknowledged")
             except Exception:
                 pass
 
     def _on_snooze(self):
         if not hasattr(self, "_selected_anomaly") or not self._selected_anomaly:
             return
-        self._btn_snooze.setText("Snoozed ⏸")
+        self._btn_snooze.setText("Snoozed \u23f8")
         self._btn_acknowledge.setEnabled(False)
         self._btn_snooze.setEnabled(False)
         self._btn_dismiss.setEnabled(False)
         a = self._selected_anomaly
         if self.database_manager:
             try:
-                self.database_manager.execute(
-                    "UPDATE anomalies SET status = ? WHERE id = ?",
-                    ("snoozed", a.get("id")),
-                )
+                self.database_manager.update_anomaly_status(a.get("id"), "snoozed")
             except Exception:
                 pass
 
     def _on_dismiss(self):
         if not hasattr(self, "_selected_anomaly") or not self._selected_anomaly:
+            return
+        # Confirmation dialog to prevent accidental dismissal
+        reply = QMessageBox.question(
+            self, "Confirm Dismiss",
+            "Are you sure you want to dismiss this anomaly?\nThis will hide it from the list.",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if reply != QMessageBox.Yes:
             return
         a = self._selected_anomaly
         self._btn_dismiss.setText("Dismissed")
@@ -2209,12 +3040,11 @@ class MainWindow(QMainWindow):
                 self.anomaly_list.takeItem(i)
                 break
         self._selected_anomaly = None
+        # Clear detail panel
+        self._reset_detail_panel()
         if self.database_manager:
             try:
-                self.database_manager.execute(
-                    "UPDATE anomalies SET status = ? WHERE id = ?",
-                    ("dismissed", a.get("id")),
-                )
+                self.database_manager.update_anomaly_status(a.get("id"), "dismissed")
             except Exception:
                 pass
 
@@ -2233,27 +3063,30 @@ class MainWindow(QMainWindow):
                 self._dashboard_main_layout.setContentsMargins(14, 12, 14, 10)
                 self._dashboard_main_layout.setSpacing(10)
                 self._dashboard_cards_layout.setSpacing(10)
+                self._dashboard_top_row.setSpacing(12)
                 self._dashboard_mid_layout.setSpacing(12)
                 self._dashboard_summary_layout.setSpacing(4)
-                self._dashboard_btn_layout.setSpacing(8)
+                self._dashboard_btn_layout.setSpacing(6)
                 self._dashboard_activity_layout.setContentsMargins(12, 8, 12, 8)
                 self._dashboard_info_layout.setContentsMargins(12, 8, 12, 8)
             elif wide:
                 self._dashboard_main_layout.setContentsMargins(26, 20, 26, 16)
                 self._dashboard_main_layout.setSpacing(18)
                 self._dashboard_cards_layout.setSpacing(18)
+                self._dashboard_top_row.setSpacing(24)
                 self._dashboard_mid_layout.setSpacing(24)
                 self._dashboard_summary_layout.setSpacing(8)
-                self._dashboard_btn_layout.setSpacing(14)
+                self._dashboard_btn_layout.setSpacing(12)
                 self._dashboard_activity_layout.setContentsMargins(18, 14, 18, 14)
                 self._dashboard_info_layout.setContentsMargins(18, 10, 18, 10)
             else:
                 self._dashboard_main_layout.setContentsMargins(20, 16, 20, 12)
                 self._dashboard_main_layout.setSpacing(14)
                 self._dashboard_cards_layout.setSpacing(14)
+                self._dashboard_top_row.setSpacing(18)
                 self._dashboard_mid_layout.setSpacing(18)
                 self._dashboard_summary_layout.setSpacing(6)
-                self._dashboard_btn_layout.setSpacing(12)
+                self._dashboard_btn_layout.setSpacing(10)
                 self._dashboard_activity_layout.setContentsMargins(14, 10, 14, 10)
                 self._dashboard_info_layout.setContentsMargins(14, 8, 14, 8)
 

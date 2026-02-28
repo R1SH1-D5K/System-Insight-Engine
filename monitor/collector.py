@@ -29,6 +29,29 @@ class SystemMonitor:
         except Exception:
             # Fallback for Windows where '/' may not resolve
             disk_percent = psutil.disk_usage('C:\\').percent
+
+        # Collect all physical partitions for the UI
+        disk_partitions = []
+        try:
+            for part in psutil.disk_partitions(all=False):
+                # Skip optical/network/snap drives
+                if 'cdrom' in part.opts or part.fstype == '':
+                    continue
+                try:
+                    usage = psutil.disk_usage(part.mountpoint)
+                    disk_partitions.append({
+                        'mountpoint': part.mountpoint,
+                        'device': part.device,
+                        'fstype': part.fstype,
+                        'total_gb': usage.total / (1024 ** 3),
+                        'used_gb': usage.used / (1024 ** 3),
+                        'free_gb': usage.free / (1024 ** 3),
+                        'percent': usage.percent,
+                    })
+                except (PermissionError, OSError):
+                    continue
+        except Exception:
+            pass
         
         # Get total number of running processes
         process_count = len(psutil.pids())
@@ -92,6 +115,7 @@ class SystemMonitor:
             'cpu_percent': cpu_percent,
             'ram_percent': ram_percent,
             'disk_percent': disk_percent,
+            'disk_partitions': disk_partitions,
             'process_count': process_count,
             'top_process_name': top_process_name,
             'top_process_memory_mb': top_process_memory_mb,
