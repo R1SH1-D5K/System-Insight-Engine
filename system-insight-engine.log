@@ -272,3 +272,45 @@
 2026-02-21 02:51:49  INFO      system_insight_engine  Loaded model for context 'weekday_day'.
 2026-02-21 02:51:49  INFO      system_insight_engine  Loaded model for context 'weekday_night'.
 2026-02-21 02:51:49  INFO      system_insight_engine  Loaded model for context 'weekend'.
+2026-03-01 03:11:28  INFO      system_insight_engine  Starting system monitoring (interval: 5s)
+2026-03-01 03:11:35  INFO      system_insight_engine  Loaded model for context 'weekday_day'.
+2026-03-01 03:11:35  INFO      system_insight_engine  Loaded model for context 'weekday_night'.
+2026-03-01 03:11:35  INFO      system_insight_engine  Loaded model for context 'weekend'.
+2026-03-01 03:12:35  INFO      system_insight_engine  Anomaly detector retrained on 7560 rows.
+2026-03-01 03:12:35  INFO      system_insight_engine  Context 'weekday_day': trained on 3392 rows.
+2026-03-01 03:12:35  INFO      system_insight_engine  Context 'weekday_night': trained on 3087 rows.
+2026-03-01 03:12:35  INFO      system_insight_engine  Context 'weekend': trained on 1081 rows.
+2026-03-01 03:12:35  INFO      system_insight_engine  Detected 1 new anomalies in background cycle.
+2026-03-01 03:14:35  INFO      system_insight_engine  Detected 1 new anomalies in background cycle.
+2026-03-01 03:19:36  INFO      system_insight_engine  Detected 1 new anomalies in background cycle.
+2026-03-01 03:44:31  INFO      system_insight_engine  Starting system monitoring (interval: 5s)
+2026-03-01 03:44:37  INFO      system_insight_engine  Loaded model for context 'weekday_day'.
+2026-03-01 03:44:37  INFO      system_insight_engine  Loaded model for context 'weekday_night'.
+2026-03-01 03:44:37  INFO      system_insight_engine  Loaded model for context 'weekend'.
+2026-03-01 03:45:37  INFO      system_insight_engine  Anomaly detector retrained on 7696 rows.
+2026-03-01 03:45:37  INFO      system_insight_engine  Context 'weekday_day': trained on 3392 rows.
+2026-03-01 03:45:37  INFO      system_insight_engine  Context 'weekday_night': trained on 3087 rows.
+2026-03-01 03:45:37  INFO      system_insight_engine  Context 'weekend': trained on 1217 rows.
+2026-03-01 03:45:37  INFO      system_insight_engine  Detected 2 new anomalies in background cycle.
+2026-03-01 03:47:38  INFO      system_insight_engine  Detected 1 new anomalies in background cycle.
+2026-03-01 03:49:38  INFO      system_insight_engine  Detected 1 new anomalies in background cycle.
+2026-03-01 03:51:39  INFO      system_insight_engine  Detected 1 new anomalies in background cycle.
+2026-03-01 03:53:40  INFO      system_insight_engine  Detected 1 new anomalies in background cycle.
+2026-03-01 03:55:40  INFO      system_insight_engine  Detected 1 new anomalies in background cycle.
+2026-03-01 03:57:41  INFO      system_insight_engine  Detected 1 new anomalies in background cycle.
+2026-03-01 03:59:42  INFO      system_insight_engine  Detected 1 new anomalies in background cycle.
+2026-03-01 04:01:43  INFO      system_insight_engine  Detected 1 new anomalies in background cycle.
+2026-03-01 04:03:44  INFO      system_insight_engine  Detected 1 new anomalies in background cycle.
+2026-03-01 04:05:44  INFO      system_insight_engine  Detected 1 new anomalies in background cycle.
+2026-03-01 04:07:45  INFO      system_insight_engine  Detected 1 new anomalies in background cycle.
+2026-03-01 04:09:46  INFO      system_insight_engine  Detected 1 new anomalies in background cycle.
+2026-03-01 04:11:47  INFO      system_insight_engine  Detected 1 new anomalies in background cycle.
+2026-03-01 04:24:32  INFO      system_insight_engine  Starting system monitoring (interval: 5s)
+2026-03-01 04:24:45  INFO      system_insight_engine  Loaded model for context 'weekday_day'.
+2026-03-01 04:24:45  INFO      system_insight_engine  Loaded model for context 'weekday_night'.
+2026-03-01 04:24:45  INFO      system_insight_engine  Loaded model for context 'weekend'.
+2026-03-01 04:25:45  INFO      system_insight_engine  Anomaly detector retrained on 8026 rows.
+2026-03-01 04:25:45  INFO      system_insight_engine  Context 'weekday_day': trained on 3392 rows.
+2026-03-01 04:25:45  INFO      system_insight_engine  Context 'weekday_night': trained on 3087 rows.
+2026-03-01 04:25:45  INFO      system_insight_engine  Context 'weekend': trained on 1547 rows.
+2026-03-01 04:25:45  INFO      system_insight_engine  Detected 1 new anomalies in background cycle.

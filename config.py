@@ -30,6 +30,12 @@ SAMPLING_INTERVAL_SECONDS: int = 5
 RETENTION_DAYS: int = 30           # Rows older than this may be pruned
 
 # ---------------------------------------------------------------------------
+# UI alert color thresholds (metric percentage)
+# ---------------------------------------------------------------------------
+UI_THRESHOLD_CRITICAL: float = 90.0   # Red in dashboard cards/gauge
+UI_THRESHOLD_WARNING: float = 75.0    # Orange in dashboard cards/gauge
+
+# ---------------------------------------------------------------------------
 # Anomaly detection weights  (must sum to 1.0)
 # ---------------------------------------------------------------------------
 ANOMALY_WEIGHT_ISO: float = 0.40   # IsolationForest normalized score

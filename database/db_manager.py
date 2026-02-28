@@ -24,7 +24,7 @@ class DatabaseManager:
 
     _ANOMALY_KEYS = (
         "id", "timestamp", "anomaly_score", "severity", "description",
-        "inserted_at",
+        "inserted_at", "status",
     )
 
     _BASELINE_KEYS = (
@@ -82,6 +82,7 @@ class DatabaseManager:
         """)
         self._add_column_if_missing(cur, "anomalies", "anomaly_score", "REAL")
         self._add_column_if_missing(cur, "anomalies", "inserted_at", "TEXT")
+        self._add_column_if_missing(cur, "anomalies", "status", "TEXT DEFAULT 'active'")
 
         # --- process_baselines ----------------------------------------
         cur.execute("""
@@ -245,7 +246,7 @@ class DatabaseManager:
         with self._lock:
             cur = self._exec(
                 """SELECT id, timestamp, anomaly_score, severity, description,
-                          inserted_at
+                          inserted_at, COALESCE(status, 'active') as status
                    FROM anomalies ORDER BY timestamp DESC LIMIT ?""",
                 (limit,),
             )
@@ -256,13 +257,22 @@ class DatabaseManager:
         with self._lock:
             cur = self._exec(
                 """SELECT id, timestamp, anomaly_score, severity, description,
-                          inserted_at
+                          inserted_at, COALESCE(status, 'active') as status
                    FROM anomalies
                    WHERE timestamp >= ? AND timestamp <= ?
                    ORDER BY timestamp ASC""",
                 (start_iso, end_iso),
             )
             return [self._row_to_dict(r, self._ANOMALY_KEYS) for r in cur.fetchall()]
+
+    def update_anomaly_status(self, anomaly_id: int, status: str) -> None:
+        """Update the status of an anomaly (active/acknowledged/snoozed/dismissed)."""
+        with self._lock:
+            self._exec(
+                "UPDATE anomalies SET status = ? WHERE id = ?",
+                (status, anomaly_id),
+            )
+            self.connection.commit()  # type: ignore[union-attr]
 
     # ------------------------------------------------------------------
     # process_baselines CRUD

@@ -20,6 +20,7 @@ from PySide6.QtGui import QFont, QFontDatabase
 
 class Theme(Enum):
     DARK = "dark"
+    LIGHT = "light"
 
 
 # ---- Color palette --------------------------------------------------------
@@ -70,6 +71,51 @@ PALETTE: Dict[Theme, Dict[str, str]] = {
         "selection_bg":  "#334a78",
         "selection_text": "#ecf1ff",
     },
+    Theme.LIGHT: {
+        # Backgrounds
+        "bg_base":       "#f8fafc",
+        "bg_surface":    "#ffffff",
+        "bg_surface_2":  "#f1f5f9",
+        "bg_overlay":    "#e2e8f0",
+        "bg_input":      "#f1f5f9",
+        # Borders
+        "border":        "#cbd5e1",
+        "border_light":  "#94a3b8",
+        # Text
+        "text":          "#1e293b",
+        "text_dim":      "#475569",
+        "text_muted":    "#64748b",
+        # Accent
+        "accent":        "#6d4cdc",
+        "accent_hover":  "#7c5cff",
+        "accent_pressed":"#5a3bc7",
+        # Status colors
+        "green":         "#059669",
+        "yellow":        "#d97706",
+        "red":           "#e11d48",
+        "orange":        "#ea580c",
+        "purple":        "#7c3aed",
+        # Tab
+        "tab_active":    "#6d4cdc",
+        "tab_inactive":  "#e2e8f0",
+        # Card accents (left border)
+        "card_cpu":      "#3b82f6",
+        "card_ram":      "#059669",
+        "card_disk":     "#7c3aed",
+        "card_gpu":      "#ea580c",
+        # Charts
+        "chart_bg":      "#ffffff",
+        "chart_grid":    "#e2e8f0",
+        # Scrollbar
+        "scrollbar":     "#cbd5e1",
+        "scrollbar_hover": "#94a3b8",
+        # Incident banner
+        "incident_bg":   "#fef3c7",
+        "incident_text": "#92400e",
+        # Selection
+        "selection_bg":  "#ddd6fe",
+        "selection_text": "#1e293b",
+    },
 }
 
 
@@ -87,7 +133,7 @@ QMainWindow {{
 QWidget {{
     color: {p['text']};
     font-family: "Inter", "Segoe UI Variable Text", "Segoe UI", sans-serif;
-    font-size: 10pt;
+    font-size: 11pt;
 }}
 
 QToolTip {{
@@ -96,7 +142,7 @@ QToolTip {{
     border: 1px solid {p['border']};
     border-radius: 4px;
     padding: 4px 8px;
-    font-size: 9pt;
+    font-size: 10pt;
 }}
 
 /* ================================================================
@@ -120,7 +166,7 @@ QTabBar::tab {{
     border-top-left-radius: 8px;
     border-top-right-radius: 8px;
     font-weight: 500;
-    font-size: 10pt;
+    font-size: 11pt;
     min-width: 100px;
 }}
 
@@ -146,7 +192,7 @@ QPushButton {{
     border-radius: 8px;
     padding: 9px 18px;
     font-weight: 600;
-    font-size: 9.5pt;
+    font-size: 10pt;
 }}
 
 QPushButton:hover {{
@@ -200,7 +246,7 @@ QLabel {{
 
 QLabel[class="title"] {{
     color: {p['text_muted']};
-    font-size: 9pt;
+    font-size: 10pt;
 }}
 
 QLabel[class="value"] {{
@@ -210,12 +256,12 @@ QLabel[class="value"] {{
 
 QLabel[class="subtitle"] {{
     color: {p['text_muted']};
-    font-size: 8pt;
+    font-size: 9pt;
 }}
 
 QLabel[class="section-header"] {{
     font-weight: bold;
-    font-size: 10pt;
+    font-size: 11pt;
     color: {p['text']};
 }}
 
@@ -231,7 +277,7 @@ QLabel[class="incident-banner"] {{
     background: {p['incident_bg']};
     color: {p['incident_text']};
     border-radius: 6px;
-    font-size: 9pt;
+    font-size: 10pt;
 }}
 
 QLabel[class="status-reason"] {{
@@ -274,7 +320,7 @@ QComboBox {{
     border-radius: 6px;
     padding: 5px 12px;
     min-width: 100px;
-    font-size: 9pt;
+    font-size: 10pt;
 }}
 
 QComboBox::drop-down {{
@@ -369,13 +415,13 @@ QStatusBar {{
     background-color: {p['bg_surface']};
     color: {p['text_dim']};
     border-top: 1px solid {p['border']};
-    font-size: 8.5pt;
+    font-size: 9pt;
     padding: 2px 8px;
 }}
 
 QStatusBar QLabel {{
     color: {p['text_dim']};
-    font-size: 8.5pt;
+    font-size: 9pt;
 }}
 
 /* ================================================================
@@ -455,7 +501,7 @@ QPushButton[class="action-sm"] {{
     border: 1px solid {p['border']};
     border-radius: 6px;
     padding: 5px 12px;
-    font-size: 8.5pt;
+    font-size: 9.5pt;
     font-weight: 500;
 }}
 
@@ -470,7 +516,7 @@ QPushButton[class="action-sm-accent"] {{
     border: none;
     border-radius: 6px;
     padding: 5px 12px;
-    font-size: 8.5pt;
+    font-size: 9.5pt;
     font-weight: 600;
 }}
 
@@ -484,7 +530,7 @@ QPushButton[class="action-destructive"] {{
     border: 1px solid {p['red']};
     border-radius: 6px;
     padding: 5px 12px;
-    font-size: 8.5pt;
+    font-size: 9.5pt;
     font-weight: 500;
 }}
 
