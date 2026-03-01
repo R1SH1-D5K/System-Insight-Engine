@@ -11,6 +11,7 @@ Extends the original simple detector with:
 
 from __future__ import annotations
 
+import json
 import logging
 import math
 from datetime import datetime, timedelta
@@ -398,13 +399,59 @@ class AnomalyDetector:
                     pass  # on error, allow insertion
 
             if db_manager is not None:
+                # Compute duration: how many consecutive flagged rows precede
+                # this one (each row ≈ SAMPLING_INTERVAL_SECONDS apart).
+                duration_s = 0.0
                 try:
-                    db_manager.insert_anomaly(
+                    sampling = 5  # default
+                    try:
+                        from config import SAMPLING_INTERVAL_SECONDS
+                        sampling = SAMPLING_INTERVAL_SECONDS
+                    except ImportError:
+                        pass
+                    # Count consecutive anomalies backwards from this index
+                    consec = 1
+                    for k in range(i - 1, max(i - 20, -1), -1):
+                        if k < 0 or k >= len(flags):
+                            break
+                        if flags[k]:
+                            consec += 1
+                        else:
+                            break
+                    duration_s = round(consec * sampling, 1)
+                except Exception:
+                    pass
+
+                # Compute recurrence: how many anomalies of same severity
+                # in the last 24 hours
+                recurrence_count = 0
+                try:
+                    recurrence_count = db_manager.count_similar_anomalies(
+                        info["severity"], hours=24
+                    )
+                except Exception:
+                    pass
+
+                # Serialize root-cause for storage
+                rc_json = ""
+                try:
+                    rc_json = json.dumps(info.get("root_cause", {}), default=str)
+                except Exception:
+                    pass
+
+                try:
+                    anomaly_id = db_manager.insert_anomaly(
                         timestamp=info["timestamp"],
                         anomaly_score=info["anomaly_score"],
                         severity=info["severity"],
                         description=info["description"],
+                        duration_s=duration_s,
+                        recurrence_count=recurrence_count,
+                        root_cause_json=rc_json,
                     )
+                    info["anomaly_id"] = anomaly_id
+                    info["duration_s"] = duration_s
+                    info["recurrence_count"] = recurrence_count
                 except Exception as exc:
                     logger.warning("Failed to persist anomaly: %s", exc)
 

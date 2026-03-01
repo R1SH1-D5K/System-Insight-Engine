@@ -3,9 +3,13 @@ Root-Cause Analyzer — statistical feature attribution.
 
 Computes per-metric z-scores relative to a historical baseline and
 produces a ranked, human-readable explanation of contributors.
+Enriches output with historical frequency, delta-from-previous-window,
+and similar past incident references when a ``db_manager`` is provided.
 """
 
+import json
 import statistics
+from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple
 
 
@@ -131,25 +135,33 @@ class RootCauseAnalyzer:
         self,
         z_list: List[Tuple[str, float, float, float, float]],
         top_n: int = 4,
+        db_manager=None,
+        previous_snapshot: Optional[Dict] = None,
     ) -> Dict:
         """Produce a structured interpretation of the z-score list.
+
+        Args:
+            z_list: Output of ``analyze_event()``.
+            top_n: Maximum contributors to include.
+            db_manager: Optional ``DatabaseManager`` for historical enrichment.
+            previous_snapshot: Optional previous metric snapshot for delta
+                computation.
 
         Returns a dict with keys:
             - ``lines``: list of human-readable explanation strings.
             - ``actions``: list of suggested remediation actions.
             - ``contributors``: list of dicts with metric / z / level / pct.
+            - ``history``: dict of historical context (if db_manager given).
         """
         if not z_list:
             return {
                 "lines": ["No significant deviations detected."],
                 "actions": [],
                 "contributors": [],
+                "history": {},
             }
 
         total_abs_z = sum(abs(z) for _, z, *_ in z_list) or 1.0
-        # lines intentionally starts empty — the "Root-cause summary:"
-        # header used to appear here but was noise when stored in the DB
-        # and displayed as a dangling bullet in the UI tooltip.
         lines: List[str] = []
         actions: List[str] = []
         contributors: List[Dict] = []
@@ -166,9 +178,23 @@ class RootCauseAnalyzer:
                 level = "within normal range"
 
             pct = (absz / total_abs_z) * 100.0
+
+            # Delta from previous snapshot
+            delta_str = ""
+            if previous_snapshot:
+                prev_val = previous_snapshot.get(metric)
+                if prev_val is not None:
+                    try:
+                        delta = val - float(prev_val)
+                        arrow = "\u2191" if delta > 0 else "\u2193"
+                        delta_str = f"  {arrow}{abs(delta):.1f} from prev"
+                    except (TypeError, ValueError):
+                        pass
+
             lines.append(
                 f"  - {metric}: z={z:+.2f}  value={val:.1f}  "
                 f"(mean={mean:.1f}, std={std:.2f})  [{level}, {pct:.0f}%]"
+                f"{delta_str}"
             )
             contributors.append({
                 "metric": metric,
@@ -180,18 +206,90 @@ class RootCauseAnalyzer:
                 "contribution_pct": round(pct, 1),
             })
 
-            # Suggested actions based on the metric
             if absz > 1.5:
                 actions.extend(self._suggest_action(metric, z))
 
         if not actions:
             actions.append("Monitor the system; no immediate action required.")
 
+        # Historical enrichment
+        history: Dict = {}
+        if db_manager is not None:
+            try:
+                history = self._enrich_with_history(db_manager, contributors)
+            except Exception:
+                pass
+
         return {
             "lines": lines,
-            "actions": list(dict.fromkeys(actions)),  # deduplicate, keep order
+            "actions": list(dict.fromkeys(actions)),
             "contributors": contributors,
+            "history": history,
         }
+
+    # ------------------------------------------------------------------
+    # Historical enrichment
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _enrich_with_history(
+        db_manager, contributors: List[Dict],
+    ) -> Dict:
+        """Query DB for historical context about an anomaly.
+
+        Returns a dict with:
+            - ``anomaly_frequency_24h``: total anomalies in last 24 hours
+            - ``anomaly_frequency_7d``: total anomalies in last 7 days
+            - ``hourly_pattern``: list of (hour, count) showing recurring hours
+            - ``similar_recent``: count of same-severity anomalies in 24h
+            - ``dominant_metric_history``: how often the top metric was dominant
+        """
+        history: Dict = {}
+
+        # 24-hour and 7-day frequency
+        try:
+            freq_24h = db_manager.get_anomaly_frequency(hours=24)
+            freq_7d = db_manager.get_anomaly_frequency(hours=168)
+            history["anomaly_frequency_24h"] = freq_24h
+            history["anomaly_frequency_7d"] = freq_7d
+        except Exception:
+            pass
+
+        # Hourly recurring pattern (last 7 days)
+        try:
+            pattern = db_manager.get_hourly_anomaly_pattern(days=7)
+            history["hourly_pattern"] = pattern
+            if pattern:
+                peak_hour = max(pattern, key=lambda x: x[1])
+                history["peak_hour"] = peak_hour[0]
+                history["peak_hour_count"] = peak_hour[1]
+        except Exception:
+            pass
+
+        # Check for similar recent anomalies
+        try:
+            recent = db_manager.get_recent_anomalies(limit=50)
+            if recent and contributors:
+                top_metric = contributors[0]["metric"]
+                same_metric_count = 0
+                for a in recent:
+                    rc_raw = a.get("root_cause_json", "")
+                    if not rc_raw:
+                        continue
+                    try:
+                        rc = json.loads(rc_raw)
+                        for c in rc.get("contributors", []):
+                            if c.get("metric") == top_metric and abs(c.get("z", 0)) > 1.5:
+                                same_metric_count += 1
+                                break
+                    except (json.JSONDecodeError, TypeError):
+                        continue
+                history["dominant_metric_recurrence"] = same_metric_count
+                history["dominant_metric"] = top_metric
+        except Exception:
+            pass
+
+        return history
 
     @staticmethod
     def _suggest_action(metric: str, z: float) -> List[str]:

@@ -32,7 +32,7 @@ from PySide6.QtWidgets import (
     QStatusBar, QFileDialog, QApplication,
     QSystemTrayIcon, QMenu, QGraphicsDropShadowEffect,
     QStyledItemDelegate, QStyleOptionViewItem, QStyle,
-    QSizePolicy,
+    QSizePolicy, QToolButton,
 )
 from PySide6.QtCore import (
     Qt, QTimer, Signal, QObject, QRectF, QPropertyAnimation,
@@ -46,7 +46,7 @@ from PySide6.QtGui import (
 
 import pyqtgraph as pg
 
-from ui.theme import Theme, apply_theme, get_palette
+from ui.theme import Theme, apply_theme, get_palette, resolve_theme
 
 from config import UI_THRESHOLD_CRITICAL, UI_THRESHOLD_WARNING
 
@@ -444,6 +444,44 @@ class _AnomalyDelegate(QStyledItemDelegate):
         painter.setFont(score_font)
         painter.drawText(int(bar_x + bar_w + 6), int(bar_y + bar_h), f"{score:.2f}")
 
+        # Duration / recurrence badges (right-aligned)
+        duration = data.get("duration_s", 0)
+        recurrence = data.get("recurrence_count", 0)
+        badge_x = rect.right() - 10
+        badge_font = _ui_font(7)
+        painter.setFont(badge_font)
+
+        if recurrence and recurrence > 0:
+            badge_text = f"\u21bb{recurrence}"
+            fm = painter.fontMetrics()
+            tw = fm.horizontalAdvance(badge_text) + 10
+            badge_x -= tw
+            painter.setPen(Qt.NoPen)
+            rec_bg = QColor(p["orange"])
+            rec_bg.setAlpha(50)
+            painter.setBrush(QBrush(rec_bg))
+            painter.drawRoundedRect(QRectF(badge_x, pill_y + 1, tw, 16), 7, 7)
+            painter.setPen(QPen(QColor(p["orange"])))
+            painter.drawText(QRectF(badge_x, pill_y + 1, tw, 16), Qt.AlignCenter, badge_text)
+            badge_x -= 4
+
+        if duration and duration > 0:
+            if duration < 60:
+                dur_text = f"{duration:.0f}s"
+            else:
+                dur_text = f"{duration / 60:.1f}m"
+            dur_text = f"\u23f1{dur_text}"
+            fm = painter.fontMetrics()
+            tw = fm.horizontalAdvance(dur_text) + 10
+            badge_x -= tw
+            painter.setPen(Qt.NoPen)
+            dur_bg = QColor(p["accent"])
+            dur_bg.setAlpha(40)
+            painter.setBrush(QBrush(dur_bg))
+            painter.drawRoundedRect(QRectF(badge_x, pill_y + 1, tw, 16), 7, 7)
+            painter.setPen(QPen(QColor(p["accent"])))
+            painter.drawText(QRectF(badge_x, pill_y + 1, tw, 16), Qt.AlignCenter, dur_text)
+
         painter.restore()
 
 
@@ -454,6 +492,7 @@ class _AnomalyDelegate(QStyledItemDelegate):
 class MainWindow(QMainWindow):
     def __init__(self, database_manager: Optional["DatabaseManager"] = None):
         super().__init__()
+        import config as cfg
         self.setWindowTitle("System Insight Engine")
         self.setGeometry(100, 100, 1200, 800)
         self.database_manager = database_manager
@@ -463,10 +502,18 @@ class MainWindow(QMainWindow):
         self._health_info: Dict = {}
         self._last_toast_status: str = "Stable"
         self._prev_metrics: Optional[Dict] = None  # for trend arrows
+        self._ui_state = {
+            "show_anomaly_markers": cfg.UI_SHOW_ANOMALY_MARKERS,
+            "show_threshold_lines": cfg.UI_SHOW_THRESHOLD_LINES,
+            "show_rolling_avg": cfg.UI_ROLLING_AVG_DEFAULT,
+            "overlay_mode": False,
+        }
 
-        # Apply default theme
+        # Apply default theme (may be overridden by persisted settings)
         global _current_theme
-        _current_theme = Theme.DARK
+        import config as _cfg_theme
+        _theme_map = {"dark": Theme.DARK, "light": Theme.LIGHT, "system": Theme.SYSTEM}
+        _current_theme = _theme_map.get(_cfg_theme.UI_DEFAULT_THEME, Theme.DARK)
         apply_theme(QApplication.instance(), _current_theme)
 
         # Signal bridge
@@ -490,42 +537,56 @@ class MainWindow(QMainWindow):
         # Status bar
         self._status_bar = QStatusBar()
         self.setStatusBar(self._status_bar)
-        self._status_monitor_label = QLabel("  Monitoring: active")
+        self._status_monitor_label = QLabel("  ● Monitoring: Active")
         self._status_last_sample = QLabel("Last sample: --")
+        self._status_sampling = QLabel(f"Sampling: {cfg.SAMPLING_INTERVAL_SECONDS}s")
+        self._status_retention = QLabel(f"Retention: {cfg.RETENTION_DAYS}d")
         self._status_overhead = QLabel("Overhead: -- CPU, -- MB  ")
 
-        # Theme toggle button
-        self._theme_btn = QPushButton("\u263e  Dark")
-        self._theme_btn.setProperty("class", "secondary")
-        self._theme_btn.setFixedHeight(26)
-        self._theme_btn.setFixedWidth(90)
-        self._theme_btn.setCursor(Qt.PointingHandCursor)
-        self._theme_btn.clicked.connect(self._toggle_theme)
-
         self._status_bar.addWidget(self._status_monitor_label)
-        self._status_bar.addWidget(QLabel("  \u2502  "))
+        self._status_bar.addWidget(QLabel("  │  "))
         self._status_bar.addWidget(self._status_last_sample)
-        self._status_bar.addPermanentWidget(self._theme_btn)
-
-        # Settings button
-        self._settings_btn = QPushButton("\u2699  Settings")
-        self._settings_btn.setProperty("class", "secondary")
-        self._settings_btn.setFixedHeight(26)
-        self._settings_btn.setFixedWidth(90)
-        self._settings_btn.setCursor(Qt.PointingHandCursor)
-        self._settings_btn.clicked.connect(self._show_settings_dialog)
-        self._status_bar.addPermanentWidget(self._settings_btn)
-
-        # About button
-        self._about_btn = QPushButton("\u2139  About")
-        self._about_btn.setProperty("class", "secondary")
-        self._about_btn.setFixedHeight(26)
-        self._about_btn.setFixedWidth(80)
-        self._about_btn.setCursor(Qt.PointingHandCursor)
-        self._about_btn.clicked.connect(self._show_about_dialog)
-        self._status_bar.addPermanentWidget(self._about_btn)
-
+        self._status_bar.addWidget(QLabel("  │  "))
+        self._status_bar.addWidget(self._status_sampling)
+        self._status_bar.addWidget(QLabel("  │  "))
+        self._status_bar.addWidget(self._status_retention)
         self._status_bar.addPermanentWidget(self._status_overhead)
+
+        # ── Gear menu (top-right application control) ────────────────────
+        self._gear_btn = QToolButton()
+        self._gear_btn.setText("⚙")
+        self._gear_btn.setProperty("class", "secondary")
+        self._gear_btn.setFixedSize(36, 36)
+        self._gear_btn.setCursor(Qt.PointingHandCursor)
+        self._gear_btn.setPopupMode(QToolButton.InstantPopup)
+        self._gear_btn.setToolTip("Application Menu")
+
+        gear_menu = QMenu(self)
+
+        # Theme submenu
+        theme_menu = gear_menu.addMenu("🎨  Theme")
+        self._theme_actions = {}
+        for tname, tlabel in [("dark", "☾  Dark"), ("light", "☀  Light"), ("system", "🖥  System Default")]:
+            act = theme_menu.addAction(tlabel)
+            act.setCheckable(True)
+            act.triggered.connect(lambda checked, t=tname: self._set_theme(t))
+            self._theme_actions[tname] = act
+        # Mark current theme
+        self._sync_theme_checks()
+
+        gear_menu.addSeparator()
+        gear_menu.addAction("⚙  Settings        Ctrl+,", self._show_settings_dialog)
+        gear_menu.addAction("📄  Generate Report  Ctrl+R", self._generate_report)
+        gear_menu.addAction("📤  Export Data      Ctrl+E", self._export_data)
+        gear_menu.addSeparator()
+        gear_menu.addAction("ℹ  About", self._show_about_dialog)
+        gear_menu.addSeparator()
+        gear_menu.addAction("✕  Exit", QApplication.quit)
+
+        self._gear_btn.setMenu(gear_menu)
+
+        # Place gear button in the tab widget's corner
+        self.tab_widget.setCornerWidget(self._gear_btn, Qt.TopRightCorner)
 
         # Keyboard shortcuts
         QShortcut(QKeySequence("Ctrl+1"), self, lambda: self.tab_widget.setCurrentIndex(0))
@@ -583,15 +644,25 @@ class MainWindow(QMainWindow):
             pass
 
     def _toggle_theme(self):
-        """Switch between dark and light themes."""
+        """Quick toggle: Dark ↔ Light (keyboard shortcut Ctrl+T)."""
         global _current_theme
-        if _current_theme == Theme.DARK:
-            _current_theme = Theme.LIGHT
-            self._theme_btn.setText("\u2600  Light")
-        else:
-            _current_theme = Theme.DARK
-            self._theme_btn.setText("\u263e  Dark")
+        resolved = resolve_theme(_current_theme)
+        new = Theme.LIGHT if resolved == Theme.DARK else Theme.DARK
+        self._set_theme(new.value)
+
+    def _set_theme(self, name: str):
+        """Set theme by name ('dark', 'light', 'system') and refresh UI."""
+        global _current_theme
+        _current_theme = {"dark": Theme.DARK, "light": Theme.LIGHT, "system": Theme.SYSTEM}.get(name, Theme.DARK)
         apply_theme(QApplication.instance(), _current_theme)
+        self._sync_theme_checks()
+
+        # Persist to DB
+        if self.database_manager is not None:
+            try:
+                self.database_manager.set_setting("UI_DEFAULT_THEME", name)
+            except Exception:
+                pass
 
         # Update chart backgrounds
         if hasattr(self, "_chart_widget"):
@@ -623,6 +694,12 @@ class MainWindow(QMainWindow):
 
         # Update severity legend chips and column header
         self._update_severity_chips()
+
+    def _sync_theme_checks(self):
+        """Keep theme submenu radio checks in sync."""
+        current_name = _current_theme.value
+        for tname, act in self._theme_actions.items():
+            act.setChecked(tname == current_name)
 
     def _update_severity_chips(self):
         """Refresh severity legend chip colors and column header for current theme."""
@@ -678,40 +755,48 @@ class MainWindow(QMainWindow):
         import config as cfg
         from PySide6.QtWidgets import (
             QDialog, QDialogButtonBox, QSpinBox, QDoubleSpinBox,
-            QFormLayout, QTabWidget, QGroupBox,
+            QFormLayout, QTabWidget, QGroupBox, QLineEdit, QCheckBox,
         )
 
         dlg = QDialog(self)
         dlg.setWindowTitle("Settings")
-        dlg.setMinimumWidth(420)
+        dlg.setMinimumWidth(500)
         layout = QVBoxLayout()
 
         tabs = QTabWidget()
 
-        # ── Monitoring tab ──
-        mon_widget = QWidget()
-        mon_form = QFormLayout()
+        # ── General tab ──
+        gen_widget = QWidget()
+        gen_form = QFormLayout()
 
         sampling_spin = QSpinBox()
         sampling_spin.setRange(1, 60)
         sampling_spin.setSuffix(" seconds")
         sampling_spin.setValue(cfg.SAMPLING_INTERVAL_SECONDS)
-        mon_form.addRow("Collection Interval:", sampling_spin)
+        gen_form.addRow("Collection Interval:", sampling_spin)
 
         retention_spin = QSpinBox()
         retention_spin.setRange(1, 365)
         retention_spin.setSuffix(" days")
         retention_spin.setValue(cfg.RETENTION_DAYS)
-        mon_form.addRow("Data Retention:", retention_spin)
+        gen_form.addRow("Data Retention:", retention_spin)
 
         cooldown_spin = QSpinBox()
         cooldown_spin.setRange(10, 3600)
         cooldown_spin.setSuffix(" seconds")
         cooldown_spin.setValue(cfg.ANOMALY_COOLDOWN_SECONDS)
-        mon_form.addRow("Anomaly Cooldown:", cooldown_spin)
+        gen_form.addRow("Anomaly Cooldown:", cooldown_spin)
 
-        mon_widget.setLayout(mon_form)
-        tabs.addTab(mon_widget, "Monitoring")
+        gpu_cb = QCheckBox("Enable GPU monitoring (nvidia-smi)")
+        gpu_cb.setChecked(cfg.ENABLE_GPU_MONITORING)
+        gen_form.addRow(gpu_cb)
+
+        notif_cb = QCheckBox("Show anomaly toast notifications")
+        notif_cb.setChecked(cfg.ENABLE_ANOMALY_NOTIFICATIONS)
+        gen_form.addRow(notif_cb)
+
+        gen_widget.setLayout(gen_form)
+        tabs.addTab(gen_widget, "General")
 
         # ── Detection tab ──
         det_widget = QWidget()
@@ -729,14 +814,14 @@ class MainWindow(QMainWindow):
         sev_high.setSingleStep(0.01)
         sev_high.setDecimals(2)
         sev_high.setValue(cfg.SEVERITY_HIGH)
-        det_form.addRow("Severity High (\u2265):", sev_high)
+        det_form.addRow("Severity High (≥):", sev_high)
 
         sev_med = QDoubleSpinBox()
         sev_med.setRange(0.10, 1.0)
         sev_med.setSingleStep(0.01)
         sev_med.setDecimals(2)
         sev_med.setValue(cfg.SEVERITY_MEDIUM)
-        det_form.addRow("Severity Medium (\u2265):", sev_med)
+        det_form.addRow("Severity Medium (≥):", sev_med)
 
         contam = QDoubleSpinBox()
         contam.setRange(0.001, 0.20)
@@ -744,6 +829,14 @@ class MainWindow(QMainWindow):
         contam.setDecimals(3)
         contam.setValue(cfg.ANOMALY_CONTAMINATION)
         det_form.addRow("IF Contamination:", contam)
+
+        corr_cb = QCheckBox("Enable multi-metric correlation")
+        corr_cb.setChecked(cfg.ENABLE_MULTI_METRIC_CORRELATION)
+        det_form.addRow(corr_cb)
+
+        baseline_cb = QCheckBox("Enable rolling baseline")
+        baseline_cb.setChecked(cfg.ENABLE_ROLLING_BASELINE)
+        det_form.addRow(baseline_cb)
 
         det_widget.setLayout(det_form)
         tabs.addTab(det_widget, "Detection")
@@ -770,17 +863,70 @@ class MainWindow(QMainWindow):
         proc_sigma.setSingleStep(0.5)
         proc_sigma.setDecimals(1)
         proc_sigma.setValue(cfg.PROCESS_SIGMA_THRESHOLD)
-        thr_form.addRow("Process \u03c3 Threshold:", proc_sigma)
+        thr_form.addRow("Process σ Threshold:", proc_sigma)
 
         thr_widget.setLayout(thr_form)
         tabs.addTab(thr_widget, "Thresholds")
 
+        # ── UI tab ──
+        ui_widget = QWidget()
+        ui_form = QFormLayout()
+
+        theme_combo = QComboBox()
+        theme_combo.addItems(["Dark", "Light", "System Default"])
+        theme_idx = {"dark": 0, "light": 1, "system": 2}.get(_current_theme.value, 0)
+        theme_combo.setCurrentIndex(theme_idx)
+        ui_form.addRow("Default Theme:", theme_combo)
+
+        markers_cb = QCheckBox("Show anomaly markers on timeline")
+        markers_cb.setChecked(self._ui_state.get("show_anomaly_markers", True))
+        ui_form.addRow(markers_cb)
+
+        thresholds_cb = QCheckBox("Show threshold lines on timeline")
+        thresholds_cb.setChecked(self._ui_state.get("show_threshold_lines", True))
+        ui_form.addRow(thresholds_cb)
+
+        rolling_cb = QCheckBox("Enable rolling average by default")
+        rolling_cb.setChecked(cfg.UI_ROLLING_AVG_DEFAULT)
+        ui_form.addRow(rolling_cb)
+
+        ui_widget.setLayout(ui_form)
+        tabs.addTab(ui_widget, "UI")
+
+        # ── Alerting tab ──
+        alert_widget = QWidget()
+        alert_form = QFormLayout()
+
+        webhook_edit = QLineEdit()
+        webhook_edit.setPlaceholderText("https://hooks.slack.com/services/...")
+        webhook_edit.setText(cfg.ALERT_WEBHOOK_URL)
+        alert_form.addRow("Webhook URL:", webhook_edit)
+
+        alert_sev_combo = QComboBox()
+        alert_sev_combo.addItems(["Low", "Medium", "High"])
+        idx = {"Low": 0, "Medium": 1, "High": 2}.get(cfg.ALERT_MIN_SEVERITY, 2)
+        alert_sev_combo.setCurrentIndex(idx)
+        alert_form.addRow("Minimum Severity:", alert_sev_combo)
+
+        alert_cooldown = QSpinBox()
+        alert_cooldown.setRange(30, 3600)
+        alert_cooldown.setSuffix(" seconds")
+        alert_cooldown.setValue(cfg.ALERT_COOLDOWN_SECONDS)
+        alert_form.addRow("Alert Cooldown:", alert_cooldown)
+
+        alert_widget.setLayout(alert_form)
+        tabs.addTab(alert_widget, "Alerting")
+
         layout.addWidget(tabs)
+
+        # Persistence checkbox
+        persist_cb = QCheckBox("Save settings to database (persist across restarts)")
+        persist_cb.setChecked(True)
+        layout.addWidget(persist_cb)
 
         # Note
         note = QLabel(
-            "<i>Changes apply immediately to running session. "
-            "Restart the app to reset to defaults.</i>"
+            "<i>Changes apply immediately to running session.</i>"
         )
         note.setWordWrap(True)
         note.setStyleSheet("font-size: 8.5pt; padding: 4px;")
@@ -806,21 +952,86 @@ class MainWindow(QMainWindow):
             cfg.PROCESS_TOP_N = proc_top.value()
             cfg.PROCESS_SIGMA_THRESHOLD = proc_sigma.value()
 
+            # New General options
+            cfg.ENABLE_GPU_MONITORING = gpu_cb.isChecked()
+            cfg.ENABLE_ANOMALY_NOTIFICATIONS = notif_cb.isChecked()
+
+            # New Detection options
+            cfg.ENABLE_MULTI_METRIC_CORRELATION = corr_cb.isChecked()
+            cfg.ENABLE_ROLLING_BASELINE = baseline_cb.isChecked()
+
+            # Alerting config
+            cfg.ALERT_WEBHOOK_URL = webhook_edit.text().strip()
+            cfg.ALERT_MIN_SEVERITY = alert_sev_combo.currentText()
+            cfg.ALERT_COOLDOWN_SECONDS = alert_cooldown.value()
+
+            # UI settings
+            theme_name = ["dark", "light", "system"][theme_combo.currentIndex()]
+            cfg.UI_DEFAULT_THEME = theme_name
+            self._set_theme(theme_name)
+
+            cfg.UI_SHOW_ANOMALY_MARKERS = markers_cb.isChecked()
+            cfg.UI_SHOW_THRESHOLD_LINES = thresholds_cb.isChecked()
+            cfg.UI_ROLLING_AVG_DEFAULT = rolling_cb.isChecked()
+
+            # Update internal UI state and apply visibility
+            self._ui_state["show_anomaly_markers"] = markers_cb.isChecked()
+            self._ui_state["show_threshold_lines"] = thresholds_cb.isChecked()
+            self._ui_state["show_rolling_avg"] = rolling_cb.isChecked()
+            self._apply_timeline_visibility()
+
             # Update dashboard timer interval
             self.dashboard_timer.setInterval(cfg.SAMPLING_INTERVAL_SECONDS * 1000)
             self.timeline_timer.setInterval(cfg.SAMPLING_INTERVAL_SECONDS * 1000)
 
+            # Update status strip
+            self._status_sampling.setText(f"Sampling: {cfg.SAMPLING_INTERVAL_SECONDS}s")
+            self._status_retention.setText(f"Retention: {cfg.RETENTION_DAYS}d")
+
             # Update score tooltip with new thresholds
             self.detail_score.setToolTip(
                 "Anomaly Score Breakdown:\n"
-                f"  \u2022 Isolation Forest: {cfg.ANOMALY_WEIGHT_ISO:.0%}\n"
-                f"  \u2022 Z-score aggregate: {cfg.ANOMALY_WEIGHT_Z:.0%}\n"
-                f"  \u2022 Trend/predictive risk: {cfg.ANOMALY_WEIGHT_TREND:.0%}\n"
-                f"  \u2022 Context-aware model: {cfg.ANOMALY_WEIGHT_CONTEXT:.0%}\n\n"
-                f"Score \u2265 {cfg.SEVERITY_HIGH} \u2192 High severity\n"
-                f"Score \u2265 {cfg.SEVERITY_MEDIUM} \u2192 Medium severity\n"
-                f"Score < {cfg.SEVERITY_MEDIUM} \u2192 Low severity"
+                f"  • Isolation Forest: {cfg.ANOMALY_WEIGHT_ISO:.0%}\n"
+                f"  • Z-score aggregate: {cfg.ANOMALY_WEIGHT_Z:.0%}\n"
+                f"  • Trend/predictive risk: {cfg.ANOMALY_WEIGHT_TREND:.0%}\n"
+                f"  • Context-aware model: {cfg.ANOMALY_WEIGHT_CONTEXT:.0%}\n\n"
+                f"Score ≥ {cfg.SEVERITY_HIGH} → High severity\n"
+                f"Score ≥ {cfg.SEVERITY_MEDIUM} → Medium severity\n"
+                f"Score < {cfg.SEVERITY_MEDIUM} → Low severity"
             )
+
+            # Persist to database if requested
+            if persist_cb.isChecked() and self.database_manager is not None:
+                settings_map = {
+                    "SAMPLING_INTERVAL_SECONDS": str(cfg.SAMPLING_INTERVAL_SECONDS),
+                    "RETENTION_DAYS": str(cfg.RETENTION_DAYS),
+                    "ANOMALY_COOLDOWN_SECONDS": str(cfg.ANOMALY_COOLDOWN_SECONDS),
+                    "ANOMALY_SCORE_THRESHOLD": str(cfg.ANOMALY_SCORE_THRESHOLD),
+                    "SEVERITY_HIGH": str(cfg.SEVERITY_HIGH),
+                    "SEVERITY_MEDIUM": str(cfg.SEVERITY_MEDIUM),
+                    "ANOMALY_CONTAMINATION": str(cfg.ANOMALY_CONTAMINATION),
+                    "DISK_THRESHOLD_PERCENT": str(cfg.DISK_THRESHOLD_PERCENT),
+                    "PROCESS_TOP_N": str(cfg.PROCESS_TOP_N),
+                    "PROCESS_SIGMA_THRESHOLD": str(cfg.PROCESS_SIGMA_THRESHOLD),
+                    "ENABLE_GPU_MONITORING": str(cfg.ENABLE_GPU_MONITORING),
+                    "ENABLE_ANOMALY_NOTIFICATIONS": str(cfg.ENABLE_ANOMALY_NOTIFICATIONS),
+                    "ENABLE_MULTI_METRIC_CORRELATION": str(cfg.ENABLE_MULTI_METRIC_CORRELATION),
+                    "ENABLE_ROLLING_BASELINE": str(cfg.ENABLE_ROLLING_BASELINE),
+                    "ALERT_WEBHOOK_URL": cfg.ALERT_WEBHOOK_URL,
+                    "ALERT_MIN_SEVERITY": cfg.ALERT_MIN_SEVERITY,
+                    "ALERT_COOLDOWN_SECONDS": str(cfg.ALERT_COOLDOWN_SECONDS),
+                    "UI_DEFAULT_THEME": cfg.UI_DEFAULT_THEME,
+                    "UI_SHOW_ANOMALY_MARKERS": str(cfg.UI_SHOW_ANOMALY_MARKERS),
+                    "UI_SHOW_THRESHOLD_LINES": str(cfg.UI_SHOW_THRESHOLD_LINES),
+                    "UI_ROLLING_AVG_DEFAULT": str(cfg.UI_ROLLING_AVG_DEFAULT),
+                }
+                try:
+                    for key, val in settings_map.items():
+                        self.database_manager.set_setting(key, val)
+                    logger.info("Settings persisted to database.")
+                except Exception as exc:
+                    logger.warning("Failed to persist settings: %s", exc)
+
             logger.info("Settings updated: sampling=%ds, threshold=%.2f",
                          cfg.SAMPLING_INTERVAL_SECONDS, cfg.ANOMALY_SCORE_THRESHOLD)
 
@@ -944,21 +1155,6 @@ class MainWindow(QMainWindow):
         for card in (self.cpu_card, self.ram_card, self.disk_card, self.gpu_card):
             cards_row.addWidget(card, 1)
         cards_layout.addLayout(cards_row)
-
-        # ── Disk partitions row (below cards, inside the top section) ──
-        self._disk_partitions_frame = QFrame()
-        self._disk_partitions_frame.setProperty("class", "card")
-        self._disk_partitions_layout = QHBoxLayout()
-        self._disk_partitions_layout.setContentsMargins(12, 6, 12, 6)
-        self._disk_partitions_layout.setSpacing(16)
-        disk_part_icon = QLabel("\U0001f4bf  Disk Partitions")
-        disk_part_icon.setProperty("class", "subtitle")
-        disk_part_icon.setStyleSheet("font-weight: bold; font-size: 9pt;")
-        self._disk_partitions_layout.addWidget(disk_part_icon)
-        self._disk_partition_labels: list = []
-        self._disk_partitions_frame.setLayout(self._disk_partitions_layout)
-        self._disk_partitions_frame.setVisible(False)
-        cards_layout.addWidget(self._disk_partitions_frame)
 
         top_row.addLayout(cards_layout, stretch=1)
         main_layout.addLayout(top_row)
@@ -1262,8 +1458,8 @@ class MainWindow(QMainWindow):
         except Exception:
             pass
 
-        # Refresh disk partitions display
-        self._refresh_disk_partitions()
+        # Integrate per-partition info into the Disk card
+        self._refresh_disk_partitions_inline()
 
         self._refresh_anomaly_counts()
         self._refresh_recent_activity()
@@ -1319,8 +1515,8 @@ class MainWindow(QMainWindow):
         except Exception:
             self._top_procs_label.setText("")
 
-    def _refresh_disk_partitions(self):
-        """Populate disk partition bars from live psutil data."""
+    def _refresh_disk_partitions_inline(self):
+        """Show per-partition breakdown inside the Disk card's subtitle + tooltip."""
         try:
             partitions = []
             for part in psutil.disk_partitions(all=False):
@@ -1337,40 +1533,46 @@ class MainWindow(QMainWindow):
                 except (PermissionError, OSError):
                     continue
 
-            if len(partitions) <= 1:
-                self._disk_partitions_frame.setVisible(False)
+            if not partitions:
                 return
 
-            self._disk_partitions_frame.setVisible(True)
             p = get_palette(_current_theme)
 
-            # Clear old partition labels
-            for lbl in self._disk_partition_labels:
-                self._disk_partitions_layout.removeWidget(lbl)
-                lbl.deleteLater()
-            self._disk_partition_labels.clear()
+            # Build a compact subtitle: "C: 67% | D: 42%"
+            subtitle_parts = []
+            for part in partitions:
+                mp = part['mountpoint'].rstrip('\\/')
+                if not mp:
+                    mp = '/'
+                subtitle_parts.append(f"{mp} {part['percent']:.0f}%")
+            self.disk_card._subtitle.setText("  \u2502  ".join(subtitle_parts))
 
-            text_muted = p['text_muted']
+            # Build a rich HTML tooltip with mini bars per partition
+            tip_lines = ['<div style="padding:4px 2px; line-height:1.6;">']
+            tip_lines.append('<b>Disk Partitions</b><br/>')
             for part in partitions:
                 pct = part['percent']
-                color = p['red'] if pct > UI_THRESHOLD_CRITICAL else (p['orange'] if pct > UI_THRESHOLD_WARNING else p['green'])
-                text = (
-                    f"<span style='font-weight:bold;'>{part['mountpoint']}</span> "
-                    f"<span style='color:{color};'>{pct:.1f}%</span> "
-                    f"<span style='color:{text_muted};'>({part['used_gb']:.1f} / {part['total_gb']:.1f} GB)</span>"
+                color = (p['red'] if pct > UI_THRESHOLD_CRITICAL
+                         else p['orange'] if pct > UI_THRESHOLD_WARNING
+                         else p['green'])
+                bar_w = int(min(120, max(4, pct * 1.2)))
+                mp = part['mountpoint'].rstrip('\\/')
+                if not mp:
+                    mp = '/'
+                tip_lines.append(
+                    f'<span style="font-weight:bold;">{mp}</span>&nbsp;&nbsp;'
+                    f'<span style="display:inline-block; background:{color}; '
+                    f'height:10px; width:{bar_w}px; border-radius:3px; '
+                    f'vertical-align:middle;"></span>&nbsp;'
+                    f'<span style="color:{color};">{pct:.1f}%</span>&nbsp;'
+                    f'<span style="color:{p["text_muted"]};">{part["used_gb"]:.1f}/{part["total_gb"]:.0f} GB</span>'
+                    f'<br/>'
                 )
-                lbl = QLabel(text)
-                lbl.setStyleSheet("font-size: 9pt;")
-                self._disk_partitions_layout.addWidget(lbl)
-                self._disk_partition_labels.append(lbl)
-
-            # Add stretch at end
-            spacer = QLabel("")
-            self._disk_partitions_layout.addWidget(spacer, stretch=1)
-            self._disk_partition_labels.append(spacer)
+            tip_lines.append('</div>')
+            self.disk_card.setToolTip(''.join(tip_lines))
 
         except Exception:
-            self._disk_partitions_frame.setVisible(False)
+            pass
 
     def _on_health_gauge_clicked(self, event):
         """Show health score breakdown dialog when gauge is clicked."""
@@ -1846,33 +2048,84 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(12, 12, 12, 8)
         self._timeline_layout = layout
 
-        # Selector bar
-        selector = QHBoxLayout()
-        selector.setAlignment(Qt.AlignLeft)
+        # ── Toolbar row 1: Window + Zoom ──
+        toolbar1 = QHBoxLayout()
+        toolbar1.setAlignment(Qt.AlignLeft)
+
         window_label = QLabel("Window:")
         window_label.setProperty("class", "subtitle")
-        selector.addWidget(window_label)
+        toolbar1.addWidget(window_label)
         self.timeline_combo = QComboBox()
         self.timeline_combo.addItems(["15 min", "60 min", "6 hours", "24 hours"])
         self.timeline_combo.setCurrentIndex(1)
         self.timeline_combo.currentIndexChanged.connect(self._on_timeline_window_changed)
-        selector.addWidget(self.timeline_combo)
+        toolbar1.addWidget(self.timeline_combo)
 
-        # Reset zoom button
-        reset_zoom_btn = QPushButton("Reset Zoom")
-        reset_zoom_btn.setProperty("class", "secondary")
-        reset_zoom_btn.setFixedHeight(28)
-        reset_zoom_btn.setFixedWidth(100)
-        reset_zoom_btn.clicked.connect(self._reset_timeline_zoom)
-        selector.addWidget(reset_zoom_btn)
+        toolbar1.addSpacing(12)
 
-        # Time range label
-        selector.addStretch()
+        # Zoom controls
+        for label, slot in [("🔍+", self._zoom_in), ("🔍−", self._zoom_out), ("↺ Reset", self._reset_timeline_zoom)]:
+            btn = QPushButton(label)
+            btn.setProperty("class", "secondary")
+            btn.setFixedHeight(28)
+            btn.setFixedWidth(70)
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.clicked.connect(slot)
+            toolbar1.addWidget(btn)
+
+        toolbar1.addSpacing(12)
+
+        # Snap to next anomaly
+        snap_btn = QPushButton("⏭ Anomaly")
+        snap_btn.setProperty("class", "secondary")
+        snap_btn.setFixedHeight(28)
+        snap_btn.setFixedWidth(100)
+        snap_btn.setCursor(Qt.PointingHandCursor)
+        snap_btn.setToolTip("Jump to the next anomaly marker")
+        snap_btn.clicked.connect(self._snap_to_next_anomaly)
+        toolbar1.addWidget(snap_btn)
+
+        # Time range label (right-aligned)
+        toolbar1.addStretch()
         self._timeline_range_label = QLabel("")
         self._timeline_range_label.setProperty("class", "subtitle")
-        selector.addWidget(self._timeline_range_label)
+        toolbar1.addWidget(self._timeline_range_label)
 
-        layout.addLayout(selector)
+        layout.addLayout(toolbar1)
+
+        # ── Toolbar row 2: Toggles + Overlay ──
+        toolbar2 = QHBoxLayout()
+        toolbar2.setAlignment(Qt.AlignLeft)
+
+        from PySide6.QtWidgets import QCheckBox
+        self._markers_cb = QCheckBox("Anomaly Markers")
+        self._markers_cb.setChecked(self._ui_state.get("show_anomaly_markers", True))
+        self._markers_cb.setToolTip("Show/hide anomaly markers on all charts")
+        self._markers_cb.stateChanged.connect(self._toggle_anomaly_markers)
+        toolbar2.addWidget(self._markers_cb)
+
+        self._thresholds_cb = QCheckBox("Threshold Lines")
+        self._thresholds_cb.setChecked(self._ui_state.get("show_threshold_lines", True))
+        self._thresholds_cb.setToolTip("Show/hide warning (75%) and critical (90%) lines")
+        self._thresholds_cb.stateChanged.connect(self._toggle_threshold_lines)
+        toolbar2.addWidget(self._thresholds_cb)
+
+        self._rolling_avg_cb = QCheckBox("Rolling Avg")
+        self._rolling_avg_cb.setToolTip("Overlay a smoothed rolling average curve (12-sample window)")
+        self._rolling_avg_cb.setChecked(self._ui_state.get("show_rolling_avg", False))
+        self._rolling_avg_cb.stateChanged.connect(lambda _: self.update_timeline())
+        toolbar2.addWidget(self._rolling_avg_cb)
+
+        toolbar2.addSpacing(16)
+
+        # Overlay mode
+        self._overlay_cb = QCheckBox("Overlay Mode")
+        self._overlay_cb.setToolTip("Overlay all metrics on a single normalized chart")
+        self._overlay_cb.setChecked(False)
+        self._overlay_cb.stateChanged.connect(self._toggle_overlay_mode)
+        toolbar2.addWidget(self._overlay_cb)
+
+        layout.addLayout(toolbar2)
 
         # 4 stacked pyqtgraph plots in a GraphicsLayoutWidget
         p = get_palette(_current_theme)
@@ -1892,7 +2145,10 @@ class MainWindow(QMainWindow):
         self._timeline_scatters = []
         self._timeline_crosshair_v = []
         self._timeline_crosshair_h = []
+        self._timeline_rolling_curves = []  # rolling average overlay
         self._timeline_color_list = chart_colors  # store for hover colour-coding
+        self._timeline_warn_lines = []    # warning threshold lines
+        self._timeline_crit_lines = []    # critical threshold lines
 
         for i, (name, key, color) in enumerate(zip(chart_names, chart_keys, chart_colors)):
             if i > 0:
@@ -1964,6 +2220,8 @@ class MainWindow(QMainWindow):
             )
             plot.addItem(warn_line)
             plot.addItem(crit_line)
+            self._timeline_warn_lines.append(warn_line)
+            self._timeline_crit_lines.append(crit_line)
 
             # ── Crosshair ──
             cv = pg.InfiniteLine(angle=90, movable=False,
@@ -1979,9 +2237,47 @@ class MainWindow(QMainWindow):
             self._timeline_crosshair_v.append(cv)
             self._timeline_crosshair_h.append(ch)
 
+            # Rolling average overlay curve (dashed, same colour, thinner)
+            roll_pen = pg.mkPen(QColor(color), width=2, style=Qt.DashLine)
+            roll_curve = plot.plot(pen=roll_pen)
+            roll_curve.setVisible(False)
+            self._timeline_rolling_curves.append(roll_curve)
+
         # Link x-axes of all plots to the first one
         for plot in self._timeline_plots[1:]:
             plot.setXLink(self._timeline_plots[0])
+
+        # ── Overlay plot (hidden by default, single combined chart) ──
+        self._overlay_widget = pg.GraphicsLayoutWidget()
+        self._overlay_widget.setBackground(p["chart_bg"])
+        self._overlay_widget.ci.setContentsMargins(4, 4, 4, 4)
+        overlay_axis = pg.DateAxisItem(orientation="bottom")
+        self._overlay_plot = self._overlay_widget.addPlot(row=0, col=0, axisItems={"bottom": overlay_axis})
+        self._overlay_plot.setTitle("Multi-Metric Overlay (Normalized 0–100%)", color=p["text_dim"], size="9pt")
+        self._overlay_plot.setLabel("left", "%")
+        self._overlay_plot.showGrid(x=True, y=True, alpha=0.22)
+        self._overlay_plot.setYRange(0, 100)
+        self._overlay_plot.setMouseEnabled(x=True, y=False)
+        ol_left = self._overlay_plot.getAxis("left")
+        ol_left.setPen(pg.mkPen(p["chart_grid"]))
+        ol_left.setTextPen(pg.mkPen(p["text_dim"]))
+        ol_left.setWidth(38)
+        ol_bottom = self._overlay_plot.getAxis("bottom")
+        ol_bottom.setPen(pg.mkPen(p["chart_grid"]))
+        ol_bottom.setTextPen(pg.mkPen(p["text_dim"]))
+
+        self._overlay_curves = {}
+        overlay_labels = ["CPU", "RAM", "Disk", "GPU"]
+        for i, (lbl, color) in enumerate(zip(overlay_labels, chart_colors)):
+            crv = self._overlay_plot.plot(pen=pg.mkPen(color, width=2), name=lbl)
+            self._overlay_curves[lbl.lower()] = crv
+        self._overlay_plot.addLegend(offset=(10, 10), labelTextColor=p["text"])
+
+        self._overlay_widget.setVisible(False)
+        layout.addWidget(self._overlay_widget)
+
+        # Apply initial visibility from UI state
+        self._apply_timeline_visibility()
 
         # Hover tooltip (HTML-formatted with colour-coded values)
         tooltip_bg = QColor(p["bg_surface_2"])
@@ -2025,6 +2321,110 @@ class MainWindow(QMainWindow):
         for plot in self._timeline_plots:
             plot.enableAutoRange()
         self.update_timeline()
+
+    def _zoom_in(self):
+        """Zoom in on the x-axis (halve the visible range)."""
+        for plot in self._timeline_plots:
+            vb = plot.vb
+            (xmin, xmax), _ = vb.viewRange()
+            mid = (xmin + xmax) / 2
+            span = (xmax - xmin) / 4
+            vb.setXRange(mid - span, mid + span, padding=0)
+
+    def _zoom_out(self):
+        """Zoom out on the x-axis (double the visible range)."""
+        for plot in self._timeline_plots:
+            vb = plot.vb
+            (xmin, xmax), _ = vb.viewRange()
+            mid = (xmin + xmax) / 2
+            span = (xmax - xmin)
+            vb.setXRange(mid - span, mid + span, padding=0)
+
+    def _toggle_anomaly_markers(self, state):
+        """Show/hide anomaly scatter markers on all charts."""
+        visible = bool(state)
+        self._ui_state["show_anomaly_markers"] = visible
+        for scatter in self._timeline_scatters:
+            scatter.setVisible(visible)
+
+    def _toggle_threshold_lines(self, state):
+        """Show/hide warning & critical threshold lines."""
+        visible = bool(state)
+        self._ui_state["show_threshold_lines"] = visible
+        for line in self._timeline_warn_lines + self._timeline_crit_lines:
+            line.setVisible(visible)
+
+    def _toggle_overlay_mode(self, state):
+        """Switch between stacked plots and single overlay chart."""
+        overlay = bool(state)
+        self._ui_state["overlay_mode"] = overlay
+        self._chart_widget.setVisible(not overlay)
+        self._overlay_widget.setVisible(overlay)
+        if overlay:
+            self._update_overlay_chart()
+
+    def _update_overlay_chart(self):
+        """Refresh the overlay chart with current timeline data."""
+        if not self._timeline_timestamps:
+            return
+        ts = np.array(self._timeline_timestamps)
+        for key, data in [("cpu", self._timeline_cpu), ("ram", self._timeline_ram),
+                          ("disk", self._timeline_disk), ("gpu", self._timeline_gpu)]:
+            arr = np.array(data)
+            if len(arr) > 0 and key in self._overlay_curves:
+                self._overlay_curves[key].setData(ts, arr)
+
+    def _snap_to_next_anomaly(self):
+        """Scroll the timeline to center on the next anomaly marker."""
+        if not hasattr(self, "_anomaly_data") or not self._anomaly_data:
+            return
+        # Current view center
+        (xmin, xmax), _ = self._timeline_plots[0].vb.viewRange()
+        center = (xmin + xmax) / 2
+        half_span = (xmax - xmin) / 2
+
+        # Find anomaly timestamps after center
+        candidates = []
+        for a in self._anomaly_data:
+            try:
+                at = datetime.fromisoformat(a["timestamp"]).timestamp()
+                if at > center + 1:  # slightly ahead
+                    candidates.append(at)
+            except Exception:
+                continue
+
+        if not candidates:
+            # Wrap around — pick the earliest anomaly
+            for a in self._anomaly_data:
+                try:
+                    at = datetime.fromisoformat(a["timestamp"]).timestamp()
+                    candidates.append(at)
+                except Exception:
+                    continue
+            if not candidates:
+                return
+
+        target = min(candidates)
+        for plot in self._timeline_plots:
+            plot.vb.setXRange(target - half_span, target + half_span, padding=0)
+
+    def _apply_timeline_visibility(self):
+        """Apply current _ui_state to timeline chart items."""
+        show_markers = self._ui_state.get("show_anomaly_markers", True)
+        show_thresh = self._ui_state.get("show_threshold_lines", True)
+
+        for scatter in self._timeline_scatters:
+            scatter.setVisible(show_markers)
+        for line in self._timeline_warn_lines + self._timeline_crit_lines:
+            line.setVisible(show_thresh)
+
+        # Sync checkboxes if they exist
+        if hasattr(self, "_markers_cb"):
+            self._markers_cb.setChecked(show_markers)
+        if hasattr(self, "_thresholds_cb"):
+            self._thresholds_cb.setChecked(show_thresh)
+        if hasattr(self, "_rolling_avg_cb"):
+            self._rolling_avg_cb.setChecked(self._ui_state.get("show_rolling_avg", False))
 
     def update_timeline(self):
         if not self.database_manager:
@@ -2085,6 +2485,25 @@ class MainWindow(QMainWindow):
                 self._timeline_curves[i].setData(ts_arr, arr)
             else:
                 self._timeline_curves[i].setData([], [])
+
+        # Rolling average overlay
+        show_rolling = self._rolling_avg_cb.isChecked()
+        rolling_window = 12  # 12 samples ≈ 1 minute at 5s interval
+        for i, arr in enumerate(data_arrays):
+            rc = self._timeline_rolling_curves[i]
+            if show_rolling and len(arr) >= rolling_window:
+                kernel = np.ones(rolling_window) / rolling_window
+                # Use 'valid' mode and pad front with NaN
+                smoothed = np.convolve(arr, kernel, mode="same")
+                # Edge handling: set first/last window/2 to NaN
+                half = rolling_window // 2
+                smoothed[:half] = np.nan
+                smoothed[-half:] = np.nan
+                rc.setData(ts_arr, smoothed)
+                rc.setVisible(True)
+            else:
+                rc.setData([], [])
+                rc.setVisible(False)
 
         # Update graph titles with current (latest) values
         p = get_palette(_current_theme)
@@ -2165,6 +2584,10 @@ class MainWindow(QMainWindow):
                 scatter.setData([], [])
             self._anomaly_data = []
 
+        # Update overlay chart if active
+        if self._ui_state.get("overlay_mode"):
+            self._update_overlay_chart()
+
     def _on_chart_mouse_moved(self, evt):
         pos = evt[0]
         # Find which plot the mouse is over
@@ -2232,8 +2655,17 @@ class MainWindow(QMainWindow):
             f'</div>'
         )
         self._hover_label.setHtml(html)
-        # Position hover label on the first plot, offset slightly right
-        view_point = self._timeline_plots[0].vb.mapSceneToView(pos)
+
+        # Move the hover label into the active plot so it stays visible
+        # regardless of which chart the user is hovering over.
+        current_parent = self._hover_label.parentItem()
+        if current_parent is not active_plot:
+            if current_parent is not None:
+                current_parent.removeItem(self._hover_label)
+            active_plot.addItem(self._hover_label)
+            self._hover_label.setZValue(1000)
+
+        view_point = active_plot.vb.mapSceneToView(pos)
         self._hover_label.setPos(view_point.x(), view_point.y())
         self._hover_label.setVisible(True)
 
@@ -2525,6 +2957,46 @@ class MainWindow(QMainWindow):
         rc_card.setLayout(rc_layout)
         detail_layout.addWidget(rc_card)
 
+        # ── Card: Metric Trend Drill-Down ──
+        trend_card = QFrame()
+        trend_card.setProperty("class", "card")
+        trend_card.setGraphicsEffect(_shadow(blur=14, dy=3, alpha=30))
+        trend_layout = QVBoxLayout()
+        trend_layout.setSpacing(4)
+        trend_layout.setContentsMargins(14, 10, 14, 10)
+
+        self._trend_header = QLabel("Metric Trend (leading up to anomaly)")
+        self._trend_header.setProperty("class", "section-header")
+        trend_layout.addWidget(self._trend_header)
+
+        self._trend_chart = pg.PlotWidget()
+        self._trend_chart.setBackground(get_palette(_current_theme)["chart_bg"])
+        self._trend_chart.setFixedHeight(140)
+        self._trend_chart.showGrid(x=True, y=True, alpha=0.15)
+        self._trend_chart.setLabel("left", "%")
+        self._trend_chart.setMouseEnabled(x=False, y=False)
+        self._trend_chart.hideButtons()
+        self._trend_curve = self._trend_chart.plot(pen=pg.mkPen("#4fc3f7", width=2))
+        self._trend_anomaly_vline = pg.InfiniteLine(
+            angle=90, movable=False,
+            pen=pg.mkPen("#ef5350", width=2, style=Qt.DashLine),
+            label="anomaly",
+            labelOpts={"color": QColor("#ef5350"), "position": 0.9},
+        )
+        self._trend_chart.addItem(self._trend_anomaly_vline)
+        self._trend_anomaly_vline.setVisible(False)
+        trend_layout.addWidget(self._trend_chart)
+
+        self._trend_info_label = QLabel("")
+        self._trend_info_label.setWordWrap(True)
+        self._trend_info_label.setStyleSheet("font-size: 9pt; padding: 2px;")
+        trend_layout.addWidget(self._trend_info_label)
+
+        trend_card.setLayout(trend_layout)
+        trend_card.setVisible(False)
+        self._trend_card = trend_card
+        detail_layout.addWidget(trend_card)
+
         # ── Card: Predictive Forecasts ──
         fc_card = QFrame()
         fc_card.setProperty("class", "card")
@@ -2794,6 +3266,7 @@ class MainWindow(QMainWindow):
         if not metrics or not self.database_manager:
             self.detail_rootcause.setText("Insufficient data.")
             self.detail_suggested.setText("")
+            self._trend_card.setVisible(False)
             return
         try:
             from analysis.root_cause import RootCauseAnalyzer
@@ -2801,9 +3274,14 @@ class MainWindow(QMainWindow):
             rows = self.database_manager.get_recent_metrics(limit=500)
             analyzer.compute_baseline(rows)
             z_list = analyzer.analyze_event(metrics)
-            result = analyzer.interpret(z_list)
+            result = analyzer.interpret(
+                z_list,
+                db_manager=self.database_manager,
+                previous_snapshot=self._prev_metrics,
+            )
 
             contributors = result.get("contributors", [])
+            history = result.get("history", {})
             p = get_palette(_current_theme)
             metric_colors = {
                 "cpu_percent": p["card_cpu"], "ram_percent": p["card_ram"],
@@ -2826,7 +3304,6 @@ class MainWindow(QMainWindow):
                     level_color = (p["red"] if "critical" in level.lower()
                                    else p["orange"] if "elevated" in level.lower()
                                    else p["green"])
-                    # Nicer metric name
                     display_name = metric.replace("_percent", "").replace("_count", "s").upper()
                     text_color = p["text"]
                     text_muted = p["text_muted"]
@@ -2842,12 +3319,46 @@ class MainWindow(QMainWindow):
                         f"<span style='color:{level_color}; font-size:9pt;'>[{level}]</span>"
                         f"</div>"
                     )
+
+                # Historical context
+                if history:
+                    html_lines.append("<br><b>Historical Context:</b><br>")
+                    freq_24h = history.get("anomaly_frequency_24h", 0)
+                    freq_7d = history.get("anomaly_frequency_7d", 0)
+                    peak_hour = history.get("peak_hour")
+                    dom_metric = history.get("dominant_metric", "")
+                    dom_count = history.get("dominant_metric_recurrence", 0)
+
+                    if freq_24h or freq_7d:
+                        html_lines.append(
+                            f"<span style='color:{text_muted};'>"
+                            f"\u2022 {freq_24h} anomalies in 24h, {freq_7d} in 7 days</span><br>"
+                        )
+                    if peak_hour is not None:
+                        html_lines.append(
+                            f"<span style='color:{text_muted};'>"
+                            f"\u2022 Most active hour: {peak_hour:02d}:00</span><br>"
+                        )
+                    if dom_metric and dom_count > 1:
+                        dom_display = dom_metric.replace("_percent", "").upper()
+                        html_lines.append(
+                            f"<span style='color:{text_muted};'>"
+                            f"\u2022 {dom_display} was top contributor in "
+                            f"{dom_count} recent anomalies</span><br>"
+                        )
+
                 html_lines.append("</div>")
                 self.detail_rootcause.setTextFormat(Qt.RichText)
                 self.detail_rootcause.setText("".join(html_lines))
+
+                # Populate metric trend drill-down for top contributor
+                self._show_metric_trend(
+                    contributors[0]["metric"], metrics, rows, p,
+                )
             else:
                 self.detail_rootcause.setTextFormat(Qt.PlainText)
                 self.detail_rootcause.setText("No significant contributors found.")
+                self._trend_card.setVisible(False)
 
             actions = result.get("actions", [])
             if actions:
@@ -2865,6 +3376,61 @@ class MainWindow(QMainWindow):
             self.detail_rootcause.setTextFormat(Qt.PlainText)
             self.detail_rootcause.setText(f"Error: {exc}")
             self.detail_suggested.setText("")
+            self._trend_card.setVisible(False)
+
+    def _show_metric_trend(self, metric: str, event_metrics: Dict,
+                            recent_rows: list, p: dict):
+        """Show the 1-hour trend of the dominant metric leading to the anomaly."""
+        try:
+            # Get values for this metric over the last ~200 samples
+            vals = []
+            ts_list = []
+            for r in recent_rows[-200:]:
+                v = r.get(metric)
+                if v is None:
+                    continue
+                try:
+                    t = datetime.fromisoformat(r["timestamp"]).timestamp()
+                    vals.append(float(v))
+                    ts_list.append(t)
+                except (ValueError, TypeError):
+                    continue
+
+            if len(vals) < 10:
+                self._trend_card.setVisible(False)
+                return
+
+            color = {
+                "cpu_percent": p["card_cpu"], "ram_percent": p["card_ram"],
+                "disk_percent": p["card_disk"], "gpu_percent": p["card_gpu"],
+                "process_count": p["purple"],
+            }.get(metric, p["accent"])
+
+            self._trend_curve.setPen(pg.mkPen(color, width=2))
+            self._trend_curve.setData(ts_list, vals)
+            self._trend_chart.setBackground(p["chart_bg"])
+
+            # Show anomaly timestamp marker
+            event_val = event_metrics.get(metric)
+            if event_val is not None and ts_list:
+                self._trend_anomaly_vline.setPos(ts_list[-1])
+                self._trend_anomaly_vline.setVisible(True)
+            else:
+                self._trend_anomaly_vline.setVisible(False)
+
+            display = metric.replace("_percent", "").replace("_count", "s").upper()
+            current = vals[-1]
+            avg = sum(vals) / len(vals)
+            delta = current - avg
+            arrow = "\u2191" if delta > 0 else "\u2193"
+            self._trend_header.setText(f"Metric Trend: {display}")
+            self._trend_info_label.setText(
+                f"Current: {current:.1f}%  |  Window avg: {avg:.1f}%  |  "
+                f"Delta: {arrow}{abs(delta):.1f}%"
+            )
+            self._trend_card.setVisible(True)
+        except Exception:
+            self._trend_card.setVisible(False)
 
     def _populate_forecasts(self):
         if not self.database_manager:

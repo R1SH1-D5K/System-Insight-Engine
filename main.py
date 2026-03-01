@@ -16,6 +16,57 @@ from ui.main_window import MainWindow
 logger = setup_logging()
 
 
+def _load_persisted_settings(db_manager: DatabaseManager) -> None:
+    """Restore settings from the app_settings table into config module."""
+    import config as cfg
+    try:
+        saved = db_manager.get_all_settings()
+    except Exception:
+        return
+
+    if not saved:
+        return
+
+    # Mapping of setting key → (config attr name, converter)
+    _MAP = {
+        "SAMPLING_INTERVAL_SECONDS": ("SAMPLING_INTERVAL_SECONDS", int),
+        "RETENTION_DAYS": ("RETENTION_DAYS", int),
+        "ANOMALY_COOLDOWN_SECONDS": ("ANOMALY_COOLDOWN_SECONDS", int),
+        "ANOMALY_SCORE_THRESHOLD": ("ANOMALY_SCORE_THRESHOLD", float),
+        "SEVERITY_HIGH": ("SEVERITY_HIGH", float),
+        "SEVERITY_MEDIUM": ("SEVERITY_MEDIUM", float),
+        "ANOMALY_CONTAMINATION": ("ANOMALY_CONTAMINATION", float),
+        "DISK_THRESHOLD_PERCENT": ("DISK_THRESHOLD_PERCENT", float),
+        "PROCESS_TOP_N": ("PROCESS_TOP_N", int),
+        "PROCESS_SIGMA_THRESHOLD": ("PROCESS_SIGMA_THRESHOLD", float),
+        "ALERT_WEBHOOK_URL": ("ALERT_WEBHOOK_URL", str),
+        "ALERT_MIN_SEVERITY": ("ALERT_MIN_SEVERITY", str),
+        "ALERT_COOLDOWN_SECONDS": ("ALERT_COOLDOWN_SECONDS", int),
+        "ENABLE_GPU_MONITORING": ("ENABLE_GPU_MONITORING", lambda v: v.lower() in ("true", "1")),
+        "ENABLE_ANOMALY_NOTIFICATIONS": ("ENABLE_ANOMALY_NOTIFICATIONS", lambda v: v.lower() in ("true", "1")),
+        "ENABLE_MULTI_METRIC_CORRELATION": ("ENABLE_MULTI_METRIC_CORRELATION", lambda v: v.lower() in ("true", "1")),
+        "ENABLE_ROLLING_BASELINE": ("ENABLE_ROLLING_BASELINE", lambda v: v.lower() in ("true", "1")),
+        "UI_DEFAULT_THEME": ("UI_DEFAULT_THEME", str),
+        "UI_SHOW_ANOMALY_MARKERS": ("UI_SHOW_ANOMALY_MARKERS", lambda v: v.lower() in ("true", "1")),
+        "UI_SHOW_THRESHOLD_LINES": ("UI_SHOW_THRESHOLD_LINES", lambda v: v.lower() in ("true", "1")),
+        "UI_ROLLING_AVG_DEFAULT": ("UI_ROLLING_AVG_DEFAULT", lambda v: v.lower() in ("true", "1")),
+    }
+
+    applied = 0
+    for key, val_str in saved.items():
+        if key not in _MAP:
+            continue
+        attr, conv = _MAP[key]
+        try:
+            setattr(cfg, attr, conv(val_str))
+            applied += 1
+        except (ValueError, TypeError):
+            pass
+
+    if applied:
+        logger.info("Restored %d persisted settings from database.", applied)
+
+
 def _background_analysis(db_manager: DatabaseManager) -> None:
     """Run periodic anomaly detection, context model retraining, and data
     pruning in a background daemon thread.
@@ -27,6 +78,10 @@ def _background_analysis(db_manager: DatabaseManager) -> None:
     from analysis.anomaly_detector import AnomalyDetector
     from analysis.context_model import ContextManager
     from analysis.predictive import compute_live_trend_risk
+    from analysis.alerting import AlertEngine
+    from config import (
+        ALERT_WEBHOOK_URL, ALERT_MIN_SEVERITY, ALERT_COOLDOWN_SECONDS,
+    )
 
     context_mgr = None
     try:
@@ -35,6 +90,14 @@ def _background_analysis(db_manager: DatabaseManager) -> None:
         logger.warning("ContextManager unavailable (sklearn missing).")
 
     detector = AnomalyDetector(context_manager=context_mgr)
+
+    # Alerting engine
+    alert_engine = AlertEngine(db_manager=db_manager)
+    alert_engine.configure(
+        webhook_url=ALERT_WEBHOOK_URL,
+        min_severity=ALERT_MIN_SEVERITY,
+        cooldown_seconds=ALERT_COOLDOWN_SECONDS,
+    )
     # Prime cpu_percent (first non-blocking call returns 0)
     import psutil as _ps
     _ps.cpu_percent(interval=None)
@@ -105,6 +168,12 @@ def _background_analysis(db_manager: DatabaseManager) -> None:
                 logger.info(
                     "Detected %d new anomalies in background cycle.", len(results)
                 )
+                # Dispatch alerts for significant anomalies
+                for anomaly in results:
+                    try:
+                        alert_engine.dispatch(anomaly)
+                    except Exception:
+                        pass
 
         except Exception as exc:
             logger.debug("Background analysis error: %s", exc)
@@ -112,6 +181,10 @@ def _background_analysis(db_manager: DatabaseManager) -> None:
 
 def main():
     db_manager = DatabaseManager("system_metrics.db")
+
+    # ── Load persisted settings ────────────────────────────────────────
+    _load_persisted_settings(db_manager)
+
     monitor = SystemMonitor()
 
     # Background monitoring thread
