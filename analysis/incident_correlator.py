@@ -1,9 +1,13 @@
 """
-Incident Correlator — Group nearby anomalies into "incidents".
+Incident Correlator — Group nearby anomalies into "incidents" and
+detect cross-metric correlations.
 
 An incident is a cluster of anomalies that occur within a short time window,
 suggesting they share a common root cause (e.g., a runaway process causing
 both CPU and RAM spikes over several minutes).
+
+Cross-metric analysis identifies which metrics co-spiked during an incident,
+enabling richer root-cause narratives.
 
 Usage::
 
@@ -11,13 +15,119 @@ Usage::
 
     incidents = correlate_incidents(anomalies, gap_seconds=120)
     # Each incident: {"start": ..., "end": ..., "duration_s": ...,
-    #                  "peak_score": ..., "count": ..., "anomalies": [...]}
+    #                  "peak_score": ..., "count": ..., "anomalies": [...],
+    #                  "correlated_metrics": [...], "cross_metric_summary": str}
 """
 
 from __future__ import annotations
 
+import json
 from datetime import datetime, timedelta
-from typing import Dict, List
+from typing import Dict, List, Optional
+
+
+def _extract_metrics_from_anomaly(anomaly: Dict) -> Dict[str, float]:
+    """Extract metric values from an anomaly dict.
+
+    Tries ``root_cause_json`` first (parsed contributors), then falls
+    back to top-level metric keys.
+    """
+    metrics: Dict[str, float] = {}
+
+    # Try root_cause_json → contributors
+    rc_raw = anomaly.get("root_cause_json", "")
+    if rc_raw and isinstance(rc_raw, str):
+        try:
+            rc = json.loads(rc_raw)
+            for c in rc.get("contributors", []):
+                m = c.get("metric")
+                v = c.get("value")
+                if m and v is not None:
+                    metrics[m] = float(v)
+        except (json.JSONDecodeError, TypeError, ValueError):
+            pass
+
+    # Fallback: direct metric keys
+    for key in ("cpu_percent", "ram_percent", "disk_percent",
+                "gpu_percent", "process_count"):
+        if key not in metrics:
+            v = anomaly.get(key)
+            if v is not None:
+                try:
+                    metrics[key] = float(v)
+                except (TypeError, ValueError):
+                    pass
+
+    return metrics
+
+
+def _identify_correlated_metrics(
+    anomalies: List[Dict],
+) -> List[Dict]:
+    """Identify which metrics deviated together across a set of anomalies.
+
+    Returns a list of metric dicts sorted by combined severity, each
+    containing ``metric``, ``max_value``, ``avg_value``, ``hit_count``.
+    """
+    from collections import defaultdict
+
+    metric_vals: Dict[str, List[float]] = defaultdict(list)
+
+    for a in anomalies:
+        m_dict = _extract_metrics_from_anomaly(a)
+        for metric, val in m_dict.items():
+            metric_vals[metric].append(val)
+
+    # Also parse root-cause contributors' z-scores for severity ranking
+    metric_zscore_max: Dict[str, float] = defaultdict(float)
+    for a in anomalies:
+        rc_raw = a.get("root_cause_json", "")
+        if rc_raw and isinstance(rc_raw, str):
+            try:
+                rc = json.loads(rc_raw)
+                for c in rc.get("contributors", []):
+                    m = c.get("metric", "")
+                    z = abs(c.get("z", 0))
+                    if m and z > metric_zscore_max[m]:
+                        metric_zscore_max[m] = z
+            except (json.JSONDecodeError, TypeError, ValueError):
+                pass
+
+    results: List[Dict] = []
+    for metric, vals in metric_vals.items():
+        if not vals:
+            continue
+        results.append({
+            "metric": metric,
+            "max_value": round(max(vals), 2),
+            "avg_value": round(sum(vals) / len(vals), 2),
+            "hit_count": len(vals),
+            "max_z": round(metric_zscore_max.get(metric, 0), 2),
+        })
+
+    # Sort by max_z descending, then hit_count
+    results.sort(key=lambda x: (x["max_z"], x["hit_count"]), reverse=True)
+    return results
+
+
+def _build_cross_metric_summary(correlated: List[Dict], count: int) -> str:
+    """Build a one-line description of correlated metrics."""
+    if not correlated:
+        return ""
+
+    significant = [c for c in correlated if c["max_z"] >= 1.5 or c["hit_count"] >= 2]
+    if not significant:
+        return ""
+
+    names = [c["metric"].replace("_percent", "").replace("_", " ").upper()
+             for c in significant[:3]]
+
+    if len(names) == 1:
+        return f"Driven primarily by {names[0]}"
+    elif len(names) == 2:
+        return f"{names[0]} and {names[1]} co-spiked"
+    else:
+        return f"{', '.join(names[:-1])}, and {names[-1]} co-spiked"
 
 
 def correlate_incidents(
@@ -110,6 +220,14 @@ def correlate_incidents(
                 f"(peak {peak_sev}, score {peak_score:.2f})"
             )
 
+        # Cross-metric correlation analysis
+        correlated = _identify_correlated_metrics(raw_anomalies)
+        cross_summary = _build_cross_metric_summary(
+            correlated, len(raw_anomalies)
+        )
+        if cross_summary and len(raw_anomalies) > 1:
+            summary += f" — {cross_summary}"
+
         incidents.append({
             "start": start_dt.isoformat(),
             "end": end_dt.isoformat(),
@@ -119,6 +237,8 @@ def correlate_incidents(
             "count": len(raw_anomalies),
             "anomalies": raw_anomalies,
             "summary": summary,
+            "correlated_metrics": correlated,
+            "cross_metric_summary": cross_summary,
         })
 
     # Newest first

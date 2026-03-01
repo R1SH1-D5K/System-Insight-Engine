@@ -93,6 +93,33 @@ class HealthScorer:
         process_penalty = min(5.0, process_anomaly_count * 1.5)
 
         health = max(0.0, base - anomaly_penalty - process_penalty)
+
+        # ── Critical-floor override ──────────────────────────────────
+        # If ANY single metric is at or above its critical threshold,
+        # force the score low enough that status cannot remain "Stable".
+        # This prevents the weighted average from masking a dangerous
+        # metric behind healthy ones (e.g., disk 87% with CPU/RAM idle
+        # could still show "Stable" without this floor).
+        crit_metrics = {
+            "cpu": (cpu_pct, 85),
+            "ram": (ram_pct, 90),
+            "disk": (disk_pct, 92),
+        }
+        if has_gpu:
+            crit_metrics["gpu"] = (gpu_pct, 90)
+
+        any_critical = any(pct >= crit for pct, crit in crit_metrics.values())
+        any_near_critical = any(
+            pct >= crit - 5 for pct, crit in crit_metrics.values()
+        )
+
+        if any_critical and health > 55:
+            # Hard cap: at least "Elevated"
+            health = 55.0
+        elif any_near_critical and health > 69:
+            # Soft cap: prevent "Stable" when a metric is within 5% of critical
+            health = 69.0
+
         health = round(health, 1)
 
         # Status label

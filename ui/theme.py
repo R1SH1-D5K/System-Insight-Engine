@@ -21,6 +21,46 @@ from PySide6.QtGui import QFont, QFontDatabase
 class Theme(Enum):
     DARK = "dark"
     LIGHT = "light"
+    SYSTEM = "system"
+
+
+def _resolve_system_theme() -> Theme:
+    """Detect OS preference and return DARK or LIGHT."""
+    try:
+        from PySide6.QtWidgets import QApplication
+        app = QApplication.instance()
+        if app is not None:
+            hints = app.styleHints()
+            if hasattr(hints, "colorScheme"):
+                scheme = hints.colorScheme()
+                # Qt6.5+: Qt.ColorScheme.Dark / Light
+                from PySide6.QtCore import Qt as _Qt
+                if hasattr(_Qt, "ColorScheme"):
+                    if scheme == _Qt.ColorScheme.Dark:
+                        return Theme.DARK
+                    return Theme.LIGHT
+    except Exception:
+        pass
+    # Fallback: check Windows registry
+    try:
+        import winreg
+        key = winreg.OpenKey(
+            winreg.HKEY_CURRENT_USER,
+            r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+        )
+        val, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+        winreg.CloseKey(key)
+        return Theme.LIGHT if val == 1 else Theme.DARK
+    except Exception:
+        pass
+    return Theme.DARK  # safe default
+
+
+def resolve_theme(theme: Theme) -> Theme:
+    """If *theme* is SYSTEM, resolve to DARK or LIGHT; otherwise pass through."""
+    if theme is Theme.SYSTEM:
+        return _resolve_system_theme()
+    return theme
 
 
 # ---- Color palette --------------------------------------------------------
@@ -460,6 +500,34 @@ QMenu::item:selected {{
     background-color: {p['selection_bg']};
 }}
 
+QMenu::separator {{
+    height: 1px;
+    background: {p['border']};
+    margin: 4px 8px;
+}}
+
+/* ================================================================
+   Tool Button (gear menu)
+   ================================================================ */
+QToolButton {{
+    background-color: {p['bg_surface_2']};
+    color: {p['text']};
+    border: 1px solid {p['border']};
+    border-radius: 8px;
+    padding: 4px;
+    font-size: 14pt;
+}}
+
+QToolButton:hover {{
+    background-color: {p['bg_overlay']};
+    border-color: {p['accent']};
+}}
+
+QToolButton::menu-indicator {{
+    image: none;
+    width: 0;
+}}
+
 /* ================================================================
    Progress Bar (used in delegate)
    ================================================================ */
@@ -543,18 +611,21 @@ QPushButton[class="action-destructive"]:hover {{
 
 # Pre-built stylesheets
 _STYLESHEETS: Dict[Theme, str] = {
-    theme: _build_qss(PALETTE[theme]) for theme in Theme
+    Theme.DARK: _build_qss(PALETTE[Theme.DARK]),
+    Theme.LIGHT: _build_qss(PALETTE[Theme.LIGHT]),
 }
 
 
 def get_stylesheet(theme: Theme) -> str:
     """Return the full QSS string for the given theme."""
-    return _STYLESHEETS[theme]
+    resolved = resolve_theme(theme)
+    return _STYLESHEETS[resolved]
 
 
 def get_palette(theme: Theme) -> Dict[str, str]:
     """Return the colour palette dict for the given theme."""
-    return PALETTE[theme]
+    resolved = resolve_theme(theme)
+    return PALETTE[resolved]
 
 
 def apply_theme(app, theme: Theme) -> None:

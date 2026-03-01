@@ -24,12 +24,17 @@ class DatabaseManager:
 
     _ANOMALY_KEYS = (
         "id", "timestamp", "anomaly_score", "severity", "description",
-        "inserted_at", "status",
+        "inserted_at", "status", "duration_s", "recurrence_count",
+        "root_cause_json",
     )
 
     _BASELINE_KEYS = (
         "id", "process_name", "median_memory_mb", "median_cpu_percent",
         "sample_count", "last_seen",
+    )
+
+    _NOTIFICATION_KEYS = (
+        "id", "timestamp", "level", "channel", "message", "anomaly_id",
     )
 
     def __init__(self, db_path: str = "system_metrics.db") -> None:
@@ -83,6 +88,9 @@ class DatabaseManager:
         self._add_column_if_missing(cur, "anomalies", "anomaly_score", "REAL")
         self._add_column_if_missing(cur, "anomalies", "inserted_at", "TEXT")
         self._add_column_if_missing(cur, "anomalies", "status", "TEXT DEFAULT 'active'")
+        self._add_column_if_missing(cur, "anomalies", "duration_s", "REAL")
+        self._add_column_if_missing(cur, "anomalies", "recurrence_count", "INTEGER DEFAULT 0")
+        self._add_column_if_missing(cur, "anomalies", "root_cause_json", "TEXT")
 
         # --- process_baselines ----------------------------------------
         cur.execute("""
@@ -93,6 +101,26 @@ class DatabaseManager:
                 median_cpu_percent REAL,
                 sample_count INTEGER DEFAULT 0,
                 last_seen TEXT
+            )
+        """)
+
+        # --- notification_log -----------------------------------------
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS notification_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                level TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                message TEXT,
+                anomaly_id INTEGER
+            )
+        """)
+
+        # --- app_settings (key-value store) ---------------------------
+        cur.execute("""
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT
             )
         """)
 
@@ -229,24 +257,34 @@ class DatabaseManager:
         anomaly_score: float,
         severity: str,
         description: str,
-    ) -> None:
-        """Persist an anomaly record."""
+        duration_s: float = 0.0,
+        recurrence_count: int = 0,
+        root_cause_json: str = "",
+    ) -> int:
+        """Persist an anomaly record. Returns the row id."""
         with self._lock:
-            self._exec(
+            cur = self._exec(
                 """INSERT INTO anomalies
-                   (timestamp, anomaly_score, severity, description, inserted_at)
-                   VALUES (?,?,?,?,?)""",
+                   (timestamp, anomaly_score, severity, description, inserted_at,
+                    duration_s, recurrence_count, root_cause_json)
+                   VALUES (?,?,?,?,?,?,?,?)""",
                 (timestamp, anomaly_score, severity, description,
-                 datetime.now().isoformat()),
+                 datetime.now().isoformat(), duration_s, recurrence_count,
+                 root_cause_json),
             )
+            row_id = cur.lastrowid
             self.connection.commit()  # type: ignore[union-attr]
+            return row_id
 
     def get_recent_anomalies(self, limit: int = 100) -> List[Dict]:
         """Return up to *limit* anomalies (newest first)."""
         with self._lock:
             cur = self._exec(
                 """SELECT id, timestamp, anomaly_score, severity, description,
-                          inserted_at, COALESCE(status, 'active') as status
+                          inserted_at, COALESCE(status, 'active') as status,
+                          COALESCE(duration_s, 0) as duration_s,
+                          COALESCE(recurrence_count, 0) as recurrence_count,
+                          root_cause_json
                    FROM anomalies ORDER BY timestamp DESC LIMIT ?""",
                 (limit,),
             )
@@ -257,7 +295,10 @@ class DatabaseManager:
         with self._lock:
             cur = self._exec(
                 """SELECT id, timestamp, anomaly_score, severity, description,
-                          inserted_at, COALESCE(status, 'active') as status
+                          inserted_at, COALESCE(status, 'active') as status,
+                          COALESCE(duration_s, 0) as duration_s,
+                          COALESCE(recurrence_count, 0) as recurrence_count,
+                          root_cause_json
                    FROM anomalies
                    WHERE timestamp >= ? AND timestamp <= ?
                    ORDER BY timestamp ASC""",
@@ -353,8 +394,111 @@ class DatabaseManager:
             self._exec(
                 "DELETE FROM anomalies WHERE timestamp < ?", (cutoff,)
             )
+            self._exec(
+                "DELETE FROM notification_log WHERE timestamp < ?", (cutoff,)
+            )
             self.connection.commit()  # type: ignore[union-attr]
             return deleted
+
+    # ------------------------------------------------------------------
+    # Notification log
+    # ------------------------------------------------------------------
+
+    def insert_notification(
+        self, level: str, channel: str, message: str,
+        anomaly_id: Optional[int] = None,
+    ) -> None:
+        """Log a sent notification."""
+        with self._lock:
+            self._exec(
+                """INSERT INTO notification_log
+                   (timestamp, level, channel, message, anomaly_id)
+                   VALUES (?,?,?,?,?)""",
+                (datetime.now().isoformat(), level, channel, message, anomaly_id),
+            )
+            self.connection.commit()  # type: ignore[union-attr]
+
+    def get_recent_notifications(self, limit: int = 50) -> List[Dict]:
+        """Return recent notification log entries."""
+        with self._lock:
+            cur = self._exec(
+                """SELECT id, timestamp, level, channel, message, anomaly_id
+                   FROM notification_log ORDER BY id DESC LIMIT ?""",
+                (limit,),
+            )
+            return [self._row_to_dict(r, self._NOTIFICATION_KEYS) for r in cur.fetchall()]
+
+    # ------------------------------------------------------------------
+    # App settings (key-value persistence)
+    # ------------------------------------------------------------------
+
+    def get_setting(self, key: str, default: Optional[str] = None) -> Optional[str]:
+        """Read a setting value by key."""
+        with self._lock:
+            cur = self._exec(
+                "SELECT value FROM app_settings WHERE key = ?", (key,)
+            )
+            row = cur.fetchone()
+            return row[0] if row else default
+
+    def set_setting(self, key: str, value: str) -> None:
+        """Upsert a setting value."""
+        with self._lock:
+            self._exec(
+                """INSERT INTO app_settings (key, value) VALUES (?, ?)
+                   ON CONFLICT(key) DO UPDATE SET value = ?""",
+                (key, value, value),
+            )
+            self.connection.commit()  # type: ignore[union-attr]
+
+    def get_all_settings(self) -> Dict:
+        """Return all settings as a dict."""
+        with self._lock:
+            cur = self._exec("SELECT key, value FROM app_settings")
+            return {row[0]: row[1] for row in cur.fetchall()}
+
+    # ------------------------------------------------------------------
+    # Anomaly similarity / recurrence queries
+    # ------------------------------------------------------------------
+
+    def count_similar_anomalies(
+        self, severity: str, hours: int = 24,
+    ) -> int:
+        """Count anomalies of the same severity in the last N hours."""
+        cutoff = (datetime.now() - timedelta(hours=hours)).isoformat()
+        with self._lock:
+            cur = self._exec(
+                """SELECT COUNT(*) FROM anomalies
+                   WHERE severity = ? AND timestamp >= ?""",
+                (severity, cutoff),
+            )
+            return cur.fetchone()[0]
+
+    def get_anomaly_frequency(self, hours: int = 24) -> Dict:
+        """Return anomaly counts grouped by severity for the last N hours."""
+        cutoff = (datetime.now() - timedelta(hours=hours)).isoformat()
+        with self._lock:
+            cur = self._exec(
+                """SELECT severity, COUNT(*) as cnt
+                   FROM anomalies WHERE timestamp >= ?
+                   GROUP BY severity""",
+                (cutoff,),
+            )
+            return {row[0]: row[1] for row in cur.fetchall()}
+
+    def get_hourly_anomaly_pattern(self, days: int = 7) -> List[Dict]:
+        """Return anomaly counts per hour-of-day over the last N days.
+        Useful for recurring-pattern detection."""
+        cutoff = (datetime.now() - timedelta(days=days)).isoformat()
+        with self._lock:
+            cur = self._exec(
+                """SELECT CAST(strftime('%%H', timestamp) AS INTEGER) as hour,
+                          COUNT(*) as cnt
+                   FROM anomalies WHERE timestamp >= ?
+                   GROUP BY hour ORDER BY hour""",
+                (cutoff,),
+            )
+            return [{"hour": row[0], "count": row[1]} for row in cur.fetchall()]
 
     def close(self) -> None:
         """Close the database connection."""

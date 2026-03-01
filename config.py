@@ -92,6 +92,37 @@ PROCESS_TOP_N: int = 10             # Track top N processes per sample
 PROCESS_SIGMA_THRESHOLD: float = 3.0
 
 # ---------------------------------------------------------------------------
+# GPU monitoring
+# ---------------------------------------------------------------------------
+ENABLE_GPU_MONITORING: bool = True     # Enable GPU data collection (nvidia-smi)
+
+# ---------------------------------------------------------------------------
+# Notifications
+# ---------------------------------------------------------------------------
+ENABLE_ANOMALY_NOTIFICATIONS: bool = True  # Show toast notifications on anomalies
+
+# ---------------------------------------------------------------------------
+# Alerting / Notifications
+# ---------------------------------------------------------------------------
+ALERT_WEBHOOK_URL: str = ""            # Empty = disabled; set to Slack/Discord/etc URL
+ALERT_MIN_SEVERITY: str = "High"       # Minimum severity to trigger external alert
+ALERT_COOLDOWN_SECONDS: int = 300      # Minimum gap between external alerts
+
+# ---------------------------------------------------------------------------
+# Multi-metric correlation & rolling baseline
+# ---------------------------------------------------------------------------
+ENABLE_MULTI_METRIC_CORRELATION: bool = True   # Cross-metric anomaly correlation
+ENABLE_ROLLING_BASELINE: bool = True           # Use rolling baseline for detection
+
+# ---------------------------------------------------------------------------
+# UI defaults
+# ---------------------------------------------------------------------------
+UI_DEFAULT_THEME: str = "dark"                 # "dark", "light", or "system"
+UI_SHOW_ANOMALY_MARKERS: bool = True           # Show anomaly markers on timeline
+UI_SHOW_THRESHOLD_LINES: bool = True           # Show warning/critical lines on timeline
+UI_ROLLING_AVG_DEFAULT: bool = False           # Rolling average enabled by default
+
+# ---------------------------------------------------------------------------
 # Logging setup
 # ---------------------------------------------------------------------------
 
