@@ -1,4 +1,5 @@
 venv/
+.venv/
 __pycache__/
 *.pyc
 *.pyo
@@ -18,3 +19,11 @@ dist/
 
 # VS Code settings
 .history/
+.pytest_cache/
+
+# Local data: contains your process names and paths
+*.db-wal
+*.db-shm
+*.log.*
+*.pdf
+.running.lock

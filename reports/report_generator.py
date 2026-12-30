@@ -11,10 +11,9 @@ Uses fpdf2 and matplotlib to build a multi-page report containing:
 
 from __future__ import annotations
 
+import json
 import logging
-import os
 import platform
-import subprocess
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, List, Optional
@@ -30,13 +29,31 @@ try:
 except ImportError:  # pragma: no cover
     FPDF = None  # type: ignore[misc,assignment]
 
+import config
+from analysis.root_cause import describe_anomaly
+
 if TYPE_CHECKING:
     from database.db_manager import DatabaseManager
 
 logger = logging.getLogger("system_insight_engine")
 
-_REPORTS_DIR = Path(__file__).resolve().parent.parent / "reports"
-_REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+_REPORTS_DIR = config.REPORTS_DIR
+
+
+def _latin1(text) -> str:
+    """The built-in PDF fonts only cover Latin-1; replace anything else."""
+    text = str(text)
+    for char, plain in (("\u2014", "-"), ("\u2013", "-"), ("\u2019", "'"),
+                        ("\u2191", "+"), ("\u2193", "-"), ("\u2026", "...")):
+        text = text.replace(char, plain)
+    return text.encode("latin-1", "replace").decode("latin-1")
+
+
+class _ReportPDF(FPDF or object):
+    """FPDF that accepts any text."""
+
+    def normalize_text(self, text):
+        return super().normalize_text(_latin1(text))
 
 _COLORS = {
     "brand": (71, 101, 255),
@@ -66,6 +83,11 @@ def _save_timeline_image(rows: List[Dict], path: Path) -> bool:
             t = datetime.fromisoformat(r["timestamp"])
         except Exception:
             continue
+        if times and (t - times[-1]).total_seconds() > 120:
+            # Break the line where the app was not running.
+            times.append(times[-1] + timedelta(seconds=1))
+            for series in (cpu, ram, disk, gpu):
+                series.append(float("nan"))
         times.append(t)
         cpu.append(r.get("cpu_percent") or 0)
         ram.append(r.get("ram_percent") or 0)
@@ -252,14 +274,14 @@ class DiagnosticReport:
         out_path = _REPORTS_DIR / filename
 
         latest = self.db.get_latest_metrics() or {}
-        rows_24h = self.db.get_recent_metrics(limit=17280)  # 24h at 5s
         anomalies = self.db.get_recent_anomalies(limit=80)
         hour_start = (now - timedelta(hours=1)).isoformat()
         day_start = (now - timedelta(hours=24)).isoformat()
+        rows_24h = self.db.get_metrics_in_range(day_start, now.isoformat())
         anomalies_hour = self.db.get_anomalies_in_range(hour_start, now.isoformat())
         anomalies_day = self.db.get_anomalies_in_range(day_start, now.isoformat())
 
-        pdf = FPDF()
+        pdf = _ReportPDF()
         pdf.set_auto_page_break(auto=True, margin=15)
         pdf.set_title("System Insight Engine - Diagnostic Report")
         pdf.set_author("System Insight Engine")
@@ -278,7 +300,7 @@ class DiagnosticReport:
         pdf.set_xy(pdf.l_margin + 4, 25)
         pdf.set_font("Helvetica", "", 10)
         pdf.cell(0, 5, f"Diagnostic Report  |  Generated {now.strftime('%Y-%m-%d %H:%M:%S')}")
-        pdf.ln(28)
+        pdf.set_y(42)
 
         status = health_info.get("status", "Unknown") if health_info else "Unknown"
         status_color = self._status_color(status)
@@ -295,13 +317,13 @@ class DiagnosticReport:
             {
                 "label": "Anomalies (1h)",
                 "value": str(len(anomalies_hour)),
-                "hint": "recent stability",
+                "hint": "last hour",
                 "color": _COLORS["warn"] if len(anomalies_hour) > 0 else _COLORS["good"],
             },
             {
                 "label": "Anomalies (24h)",
                 "value": str(len(anomalies_day)),
-                "hint": "daily activity",
+                "hint": "last 24 hours",
                 "color": _COLORS["text"],
             },
             {
@@ -399,9 +421,9 @@ class DiagnosticReport:
                 score_val = a.get("anomaly_score")
                 score_str = f"{score_val:.3f}" if score_val is not None else "N/A"
                 sev = a.get("severity") or "Low"
-                desc = (a.get("description") or "").replace("\n", " ")
-                if len(desc) > 85:
-                    desc = desc[:82] + "..."
+                desc = _latin1(describe_anomaly(a))
+                while pdf.get_string_width(desc) > col_w[4] - 3:
+                    desc = desc.removesuffix("...")[:-1].rstrip() + "..."
 
                 fill = idx % 2 == 0
                 if fill:
@@ -456,28 +478,18 @@ class DiagnosticReport:
     def _add_root_cause_section(self, pdf: "FPDF") -> None:
         """Add root-cause contributors for the most recent anomaly."""
         try:
-            from analysis.root_cause import RootCauseAnalyzer
-
             anomalies = self.db.get_recent_anomalies(limit=5)
             if not anomalies:
                 return
 
-            latest_anom = anomalies[0]
-            ts = latest_anom.get("timestamp")
-            metrics = self.db.get_metrics_by_timestamp(ts) if ts else None
-            if not metrics:
-                return
-
-            analyzer = RootCauseAnalyzer()
-            rows = self.db.get_recent_metrics(limit=500)
-            analyzer.compute_baseline(rows)
-            z_list = analyzer.analyze_event(metrics)
-            result = analyzer.interpret(z_list)
+            # Use the analysis stored when the anomaly was detected; "normal"
+            # may look different today.
+            result = json.loads(anomalies[0].get("root_cause_json") or "{}")
 
             contributors = result.get("contributors", [])
             actions = result.get("actions", [])
 
-            if not contributors:
+            if not contributors and not actions:
                 return
 
             self._section_title(pdf, "Root-Cause Analysis (Latest Anomaly)")
@@ -488,8 +500,8 @@ class DiagnosticReport:
                 metric = c.get("metric", "?")
                 z = c.get("z", 0)
                 pct = c.get("contribution_pct", 0)
-                level = c.get("level", "")
-                pdf.cell(0, 5, f"- {metric}: z={z:+.2f}  ({pct:.0f}%)  [{level}]",
+                pdf.cell(0, 5, f"- {metric}: {c.get('value', 0):.1f} (usually {c.get('mean', 0):.1f}), "
+                               f"{z:+.1f} std. deviations, {pct:.0f}% of the deviation",
                         new_x="LMARGIN", new_y="NEXT")
 
             if actions:
@@ -503,7 +515,7 @@ class DiagnosticReport:
                 pdf.ln(2)
 
         except Exception as exc:
-            logger.debug("Root-cause section failed: %s", exc)
+            logger.warning("Root-cause section failed: %s", exc)
 
     def _add_incident_section(self, pdf: "FPDF", anomalies: List[Dict]) -> None:
         """Add incident correlation summary."""
@@ -527,7 +539,7 @@ class DiagnosticReport:
             pdf.ln(2)
 
         except Exception as exc:
-            logger.debug("Incident section failed: %s", exc)
+            logger.warning("Incident section failed: %s", exc)
 
     def _add_forecast_section(self, pdf: "FPDF") -> None:
         """Add predictive forecast section."""
@@ -543,7 +555,7 @@ class DiagnosticReport:
             h = disk_info.get("hours_until_threshold")
             if h is not None:
                 r2 = disk_info.get("r_squared", 0)
-                pdf.cell(0, 5, f"- Disk: ~{h:.1f} hours to 95% (R2={r2:.2f})",
+                pdf.cell(0, 5, f"- Disk: ~{h:.1f} hours to {config.DISK_THRESHOLD_PERCENT:.0f}% (R2={r2:.2f})",
                         new_x="LMARGIN", new_y="NEXT")
             else:
                 pdf.cell(0, 5, "- Disk: no upward trend detected.",
@@ -566,12 +578,13 @@ class DiagnosticReport:
             pdf.ln(2)
 
         except Exception as exc:
-            logger.debug("Forecast section failed: %s", exc)
+            logger.warning("Forecast section failed: %s", exc)
 
     def _add_system_info(self, pdf: "FPDF") -> None:
         """Add system information footer."""
         try:
             import psutil
+            from monitor.collector import system_drive
 
             self._section_title(pdf, "System Information")
             pdf.set_font("Helvetica", "", 9)
@@ -584,27 +597,13 @@ class DiagnosticReport:
             mem = psutil.virtual_memory()
             pdf.cell(0, 5, f"- Total RAM: {mem.total / (1024**3):.1f} GB", new_x="LMARGIN", new_y="NEXT")
 
-            disk = psutil.disk_usage("/")
+            disk = psutil.disk_usage(system_drive())
             pdf.cell(0, 5, f"- Disk Total: {disk.total / (1024**3):.1f} GB", new_x="LMARGIN", new_y="NEXT")
 
             pdf.cell(0, 5, f"- Python: {platform.python_version()}", new_x="LMARGIN", new_y="NEXT")
 
         except Exception as exc:
-            logger.debug("System info section failed: %s", exc)
+            logger.warning("System info section failed: %s", exc)
 
 
-def open_file_explorer(path: Path) -> None:
-    """Open the OS file explorer to the directory containing *path*."""
-    folder = str(path.parent)
-    try:
-        if platform.system() == "Windows":
-            os.startfile(folder)  # type: ignore[attr-defined]
-        elif platform.system() == "Darwin":
-            subprocess.Popen(["open", folder])
-        else:
-            subprocess.Popen(["xdg-open", folder])
-    except Exception as exc:
-        logger.warning("Could not open file explorer: %s", exc)
-
-
-__all__ = ["DiagnosticReport", "open_file_explorer"]
+__all__ = ["DiagnosticReport"]

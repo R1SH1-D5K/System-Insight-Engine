@@ -10,14 +10,20 @@ import os
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+APP_VERSION = "2.0.0"
+
 # ---------------------------------------------------------------------------
 # Paths
 # ---------------------------------------------------------------------------
 BASE_DIR = Path(__file__).resolve().parent
-DB_PATH = BASE_DIR / "system_metrics.db"
-MODELS_DIR = BASE_DIR / "analysis" / "models"
-REPORTS_DIR = BASE_DIR / "reports"
-LOG_FILE = BASE_DIR / "system-insight-engine.log"
+# Set SIE_DATA_DIR to keep the database, models, reports and log elsewhere
+# (handy for trying things out without touching your real history).
+_DATA_OVERRIDE = os.environ.get("SIE_DATA_DIR")
+DATA_DIR = Path(_DATA_OVERRIDE).resolve() if _DATA_OVERRIDE else BASE_DIR
+DB_PATH = DATA_DIR / "system_metrics.db"
+MODELS_DIR = DATA_DIR / "models" if _DATA_OVERRIDE else BASE_DIR / "analysis" / "models"
+REPORTS_DIR = DATA_DIR / "reports"
+LOG_FILE = DATA_DIR / "system-insight-engine.log"
 
 # Ensure directories exist
 MODELS_DIR.mkdir(parents=True, exist_ok=True)
@@ -68,6 +74,7 @@ DISK_THRESHOLD_PERCENT: float = 95.0
 MEM_LEAK_SLOPE_THRESHOLD: float = 0.01   # %/sample
 MEM_LEAK_SUSTAINED_WINDOWS: int = 5
 PREDICT_SAMPLE_COUNT: int = 120
+DISK_FORECAST_DAYS: int = 14             # History used for the disk forecast
 
 # ---------------------------------------------------------------------------
 # Context model
@@ -112,7 +119,8 @@ ALERT_COOLDOWN_SECONDS: int = 300      # Minimum gap between external alerts
 # Multi-metric correlation & rolling baseline
 # ---------------------------------------------------------------------------
 ENABLE_MULTI_METRIC_CORRELATION: bool = True   # Cross-metric anomaly correlation
-ENABLE_ROLLING_BASELINE: bool = True           # Use rolling baseline for detection
+ENABLE_ROLLING_BASELINE: bool = True           # Learn "normal" from recent days only
+ROLLING_BASELINE_DAYS: int = 7
 
 # ---------------------------------------------------------------------------
 # UI defaults
@@ -121,6 +129,70 @@ UI_DEFAULT_THEME: str = "dark"                 # "dark", "light", or "system"
 UI_SHOW_ANOMALY_MARKERS: bool = True           # Show anomaly markers on timeline
 UI_SHOW_THRESHOLD_LINES: bool = True           # Show warning/critical lines on timeline
 UI_ROLLING_AVG_DEFAULT: bool = False           # Rolling average enabled by default
+
+# ---------------------------------------------------------------------------
+# Runtime settings
+#
+# Everything listed here can be changed in the Settings dialog and is stored in
+# the database.  Other modules must read these as ``config.NAME`` at the moment
+# of use; ``from config import NAME`` would freeze the value at import time.
+# ---------------------------------------------------------------------------
+
+def _to_bool(value) -> bool:
+    return str(value).strip().lower() in ("true", "1", "yes")
+
+
+SETTING_TYPES = {
+    "SAMPLING_INTERVAL_SECONDS": int,
+    "RETENTION_DAYS": int,
+    "ANOMALY_COOLDOWN_SECONDS": int,
+    "ANOMALY_SCORE_THRESHOLD": float,
+    "SEVERITY_HIGH": float,
+    "SEVERITY_MEDIUM": float,
+    "ANOMALY_CONTAMINATION": float,
+    "DISK_THRESHOLD_PERCENT": float,
+    "PROCESS_TOP_N": int,
+    "PROCESS_SIGMA_THRESHOLD": float,
+    "ALERT_WEBHOOK_URL": str,
+    "ALERT_MIN_SEVERITY": str,
+    "ALERT_COOLDOWN_SECONDS": int,
+    "ENABLE_GPU_MONITORING": _to_bool,
+    "ENABLE_ANOMALY_NOTIFICATIONS": _to_bool,
+    "ENABLE_MULTI_METRIC_CORRELATION": _to_bool,
+    "ENABLE_ROLLING_BASELINE": _to_bool,
+    "UI_DEFAULT_THEME": str,
+    "UI_SHOW_ANOMALY_MARKERS": _to_bool,
+    "UI_SHOW_THRESHOLD_LINES": _to_bool,
+    "UI_ROLLING_AVG_DEFAULT": _to_bool,
+}
+
+
+def load_settings(db_manager) -> int:
+    """Apply settings stored in the database. Returns how many were applied."""
+    applied = 0
+    for key, raw in db_manager.get_all_settings().items():
+        convert = SETTING_TYPES.get(key)
+        if convert is None:
+            continue
+        try:
+            globals()[key] = convert(raw)
+            applied += 1
+        except (TypeError, ValueError):
+            logging.getLogger("system_insight_engine").warning(
+                "Ignoring invalid stored setting %s=%r", key, raw)
+    return applied
+
+
+def update_settings(values: dict, db_manager=None) -> None:
+    """Apply *values* now and, if *db_manager* is given, persist them."""
+    unknown = set(values) - set(SETTING_TYPES)
+    if unknown:
+        raise KeyError(f"Unknown settings: {sorted(unknown)}")
+    for key, value in values.items():
+        globals()[key] = SETTING_TYPES[key](value)
+        if db_manager is not None:
+            db_manager.set_setting(key, str(value))
+
 
 # ---------------------------------------------------------------------------
 # Logging setup
@@ -139,7 +211,8 @@ def setup_logging(level: int = logging.INFO) -> logging.Logger:
     )
 
     # Rotating file handler – 5 MB max, keep 3 backups
-    fh = RotatingFileHandler(str(LOG_FILE), maxBytes=5_000_000, backupCount=3)
+    fh = RotatingFileHandler(str(LOG_FILE), maxBytes=5_000_000, backupCount=3,
+                             encoding="utf-8")
     fh.setLevel(level)
     fh.setFormatter(fmt)
     logger.addHandler(fh)
