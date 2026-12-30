@@ -8,6 +8,7 @@ and similar past incident references when a ``db_manager`` is provided.
 """
 
 import json
+import re
 import statistics
 from datetime import datetime, timedelta
 from typing import Dict, List, Optional, Tuple
@@ -39,6 +40,11 @@ class RootCauseAnalyzer:
         "disk_percent":   2.0,   # Disk changes slowly; 1-4% swings are benign
         "gpu_percent":    5.0,   # Idle GPU is noisy; small moves are harmless
         "process_count": 10.0,  # Process churn routinely swings ±10
+    }
+
+    NAMES: Dict[str, str] = {
+        "cpu_percent": "CPU", "ram_percent": "RAM", "disk_percent": "Disk",
+        "gpu_percent": "GPU", "process_count": "Processes",
     }
 
     def __init__(self) -> None:
@@ -155,6 +161,7 @@ class RootCauseAnalyzer:
         """
         if not z_list:
             return {
+                "summary": "No significant deviations detected.",
                 "lines": ["No significant deviations detected."],
                 "actions": [],
                 "contributors": [],
@@ -169,13 +176,13 @@ class RootCauseAnalyzer:
         for metric, z, val, mean, std in z_list[:top_n]:
             absz = abs(z)
             if absz > 3:
-                level = "extreme contributor"
+                level = "extreme"
             elif absz > 2:
-                level = "major contributor"
+                level = "major"
             elif absz > 1:
-                level = "minor contributor"
+                level = "minor"
             else:
-                level = "within normal range"
+                level = "normal"
 
             pct = (absz / total_abs_z) * 100.0
 
@@ -191,11 +198,7 @@ class RootCauseAnalyzer:
                     except (TypeError, ValueError):
                         pass
 
-            lines.append(
-                f"  - {metric}: z={z:+.2f}  value={val:.1f}  "
-                f"(mean={mean:.1f}, std={std:.2f})  [{level}, {pct:.0f}%]"
-                f"{delta_str}"
-            )
+            lines.append(self._describe(metric, val, mean) + delta_str)
             contributors.append({
                 "metric": metric,
                 "z": round(z, 3),
@@ -220,12 +223,21 @@ class RootCauseAnalyzer:
             except Exception:
                 pass
 
+        notable = [line for line, c in zip(lines, contributors) if c["z"] > 1]
         return {
+            "summary": "; ".join(notable) or "Unusual combination of metrics",
             "lines": lines,
             "actions": list(dict.fromkeys(actions)),
             "contributors": contributors,
             "history": history,
         }
+
+    @classmethod
+    def _describe(cls, metric: str, value: float, mean: float) -> str:
+        """E.g. ``CPU 96% (usually 15%)``."""
+        unit = "%" if metric.endswith("_percent") else ""
+        return (f"{cls.NAMES.get(metric, metric)} {value:.0f}{unit} "
+                f"(usually {mean:.0f}{unit})")
 
     # ------------------------------------------------------------------
     # Historical enrichment
@@ -248,8 +260,8 @@ class RootCauseAnalyzer:
 
         # 24-hour and 7-day frequency
         try:
-            freq_24h = db_manager.get_anomaly_frequency(hours=24)
-            freq_7d = db_manager.get_anomaly_frequency(hours=168)
+            freq_24h = sum(db_manager.get_anomaly_frequency(hours=24).values())
+            freq_7d = sum(db_manager.get_anomaly_frequency(hours=168).values())
             history["anomaly_frequency_24h"] = freq_24h
             history["anomaly_frequency_7d"] = freq_7d
         except Exception:
@@ -260,9 +272,9 @@ class RootCauseAnalyzer:
             pattern = db_manager.get_hourly_anomaly_pattern(days=7)
             history["hourly_pattern"] = pattern
             if pattern:
-                peak_hour = max(pattern, key=lambda x: x[1])
-                history["peak_hour"] = peak_hour[0]
-                history["peak_hour_count"] = peak_hour[1]
+                peak_hour = max(pattern, key=lambda x: x["count"])
+                history["peak_hour"] = peak_hour["hour"]
+                history["peak_hour_count"] = peak_hour["count"]
         except Exception:
             pass
 
@@ -305,12 +317,26 @@ class RootCauseAnalyzer:
             suggestions.append("Check for GPU-intensive workloads (games, rendering).")
         elif metric == "process_count" and z > 0:
             suggestions.append("Review and terminate unnecessary background processes.")
-        elif z < 0:
-            suggestions.append(
-                f"{metric} is unusually low — verify sensors/data collection."
-            )
         return suggestions
 
 
-__all__ = ["RootCauseAnalyzer"]
+_V1_LINE = re.compile(
+    r"- (\w+): z=([+-][\d.]+)\s+value=([\d.]+)\s+\(mean=([\d.]+)")
+
+
+def describe_anomaly(anomaly: Dict) -> str:
+    """One readable line for a stored anomaly.
+
+    Version 1 stored lines such as ``- cpu_percent: z=+3.10  value=96.0
+    (mean=15.0, std=8.00)``; those are translated.
+    """
+    text = (anomaly.get("description") or "").strip()
+    if "z=" in text:
+        text = "; ".join(
+            RootCauseAnalyzer._describe(metric, float(value), float(mean))
+            for metric, z, value, mean in _V1_LINE.findall(text) if abs(float(z)) > 1)
+    return text or "Unusual combination of metrics"
+
+
+__all__ = ["RootCauseAnalyzer", "describe_anomaly"]
 

@@ -3,7 +3,7 @@ Alerting Engine — send notifications through configurable channels.
 
 Supports:
     * **Webhook** (HTTP POST JSON)
-    * **System tray** (via Qt signal)
+    * **Desktop** (callback registered by the UI)
     * **Log** (always-on fallback)
 
 All dispatched alerts are persisted to ``notification_log`` in the DB
@@ -14,10 +14,7 @@ Usage::
     from analysis.alerting import AlertEngine
 
     engine = AlertEngine(db_manager=db_mgr)
-    engine.configure(webhook_url="https://hooks.slack.com/...",
-                     min_severity="High",
-                     cooldown_seconds=300)
-    engine.dispatch(anomaly_info)
+    engine.dispatch(anomaly_info)   # options come from config.ALERT_*
 """
 
 from __future__ import annotations
@@ -27,9 +24,11 @@ import logging
 import threading
 import time
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Optional, Tuple
 from urllib import request as urllib_request
 from urllib.error import URLError
+
+import config
 
 logger = logging.getLogger("system_insight_engine")
 
@@ -38,103 +37,57 @@ _SEVERITY_RANK = {"Low": 1, "Medium": 2, "High": 3}
 
 
 class AlertEngine:
-    """Configurable multi-channel alert dispatcher.
+    """Sends anomalies to the log, the desktop and an optional webhook.
 
-    Thread-safe: configuration and dispatch can be called from different
-    threads (e.g. the collector thread dispatches, the UI thread configures).
+    All options are read from ``config`` on every dispatch, so changes made in
+    the Settings dialog apply immediately.
     """
 
     def __init__(self, db_manager=None) -> None:
         self._db = db_manager
         self._lock = threading.Lock()
+        self._last_alert: Optional[Tuple[float, int]] = None  # (time, rank)
+        self._desktop_callback: Optional[Callable[[Dict], None]] = None
 
-        # Configuration (can be changed at runtime)
-        self._webhook_url: str = ""
-        self._min_severity: str = "High"  # Only alert on this level or above
-        self._cooldown_seconds: int = 300
-        self._enabled: bool = True
-
-        # Internal state
-        self._last_alert_time: float = 0.0
-        self._qt_callback: Optional[Callable[[Dict], None]] = None
-
-    # ------------------------------------------------------------------
-    # Configuration
-    # ------------------------------------------------------------------
-
-    def configure(
-        self,
-        webhook_url: str = "",
-        min_severity: str = "High",
-        cooldown_seconds: int = 300,
-        enabled: bool = True,
-    ) -> None:
-        """Update alerting configuration at runtime."""
-        with self._lock:
-            self._webhook_url = webhook_url.strip()
-            self._min_severity = min_severity
-            self._cooldown_seconds = max(0, cooldown_seconds)
-            self._enabled = enabled
-
-    def set_qt_callback(self, callback: Callable[[Dict], None]) -> None:
-        """Register a Qt-side callback for tray/toast notifications."""
-        with self._lock:
-            self._qt_callback = callback
-
-    @property
-    def is_configured(self) -> bool:
-        return bool(self._webhook_url)
-
-    # ------------------------------------------------------------------
-    # Dispatch
-    # ------------------------------------------------------------------
+    def set_desktop_callback(self, callback: Callable[[Dict], None]) -> None:
+        """Register a function showing a desktop notification.  It is called
+        from the analysis thread."""
+        self._desktop_callback = callback
 
     def dispatch(self, anomaly_info: Dict) -> bool:
-        """Evaluate and dispatch an alert for the given anomaly.
+        """Send an alert if severity and cooldown allow it.
 
-        Returns True if an alert was actually sent (passes severity +
-        cooldown gates), False otherwise.
+        An alert more severe than the previous one ignores the cooldown.
         """
+        severity = anomaly_info.get("severity", "Low")
+        rank = _SEVERITY_RANK.get(severity, 0)
+        if rank < _SEVERITY_RANK.get(config.ALERT_MIN_SEVERITY, 3):
+            return False
+
         with self._lock:
-            if not self._enabled:
-                return False
-
-            severity = anomaly_info.get("severity", "Low")
-            if _SEVERITY_RANK.get(severity, 0) < _SEVERITY_RANK.get(self._min_severity, 3):
-                return False
-
             now = time.monotonic()
-            if now - self._last_alert_time < self._cooldown_seconds:
-                return False
+            if self._last_alert is not None:
+                sent_at, sent_rank = self._last_alert
+                if (now - sent_at < config.ALERT_COOLDOWN_SECONDS
+                        and rank <= sent_rank):
+                    return False
+            self._last_alert = (now, rank)
 
-            self._last_alert_time = now
-
-        # Build payload
         payload = self._build_payload(anomaly_info)
+        logger.info("ALERT [%s]: %s", severity, payload["text"])
 
-        # Always log
-        logger.info("ALERT [%s]: %s", severity, payload.get("text", ""))
+        url = config.ALERT_WEBHOOK_URL.strip()
+        if url and not url.lower().startswith(("https://", "http://")):
+            logger.warning("Webhook URL ignored: it must start with http(s)://")
+            url = ""
+        self._persist(severity, payload, anomaly_info, "webhook" if url else "log")
+        if url:
+            threading.Thread(
+                target=self._send_webhook, args=(url, payload), daemon=True,
+            ).start()
 
-        # Persist to DB
-        self._persist(severity, payload, anomaly_info)
-
-        # Webhook (async to avoid blocking the collector thread)
-        if self._webhook_url:
-            t = threading.Thread(
-                target=self._send_webhook,
-                args=(self._webhook_url, payload),
-                daemon=True,
-            )
-            t.start()
-
-        # Qt callback (tray notification)
-        cb = self._qt_callback
-        if cb is not None:
-            try:
-                cb(payload)
-            except Exception as exc:
-                logger.debug("Qt alert callback failed: %s", exc)
-
+        if self._desktop_callback is not None and config.ENABLE_ANOMALY_NOTIFICATIONS:
+            self._desktop_callback(payload)
         return True
 
     # ------------------------------------------------------------------
@@ -158,7 +111,8 @@ class AlertEngine:
             text += f" — {recurrence} similar in 24h"
 
         return {
-            "text": text,
+            "text": text,       # Slack, Mattermost, Teams
+            "content": text,    # Discord
             "severity": severity,
             "score": round(score, 3) if score else 0,
             "timestamp": ts,
@@ -167,12 +121,11 @@ class AlertEngine:
             "description": desc,
         }
 
-    def _persist(self, severity: str, payload: Dict, info: Dict) -> None:
+    def _persist(self, severity: str, payload: Dict, info: Dict, channel: str) -> None:
         """Save alert to notification_log."""
         if self._db is None:
             return
         try:
-            channel = "webhook" if self._webhook_url else "log"
             self._db.insert_notification(
                 level=severity,
                 channel=channel,
@@ -190,7 +143,8 @@ class AlertEngine:
             req = urllib_request.Request(
                 url,
                 data=data,
-                headers={"Content-Type": "application/json"},
+                headers={"Content-Type": "application/json",
+                         "User-Agent": "SystemInsightEngine/2.0"},
                 method="POST",
             )
             with urllib_request.urlopen(req, timeout=10) as resp:

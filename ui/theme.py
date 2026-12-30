@@ -1,18 +1,18 @@
 """
-Theme System — Dark QSS theme for System Insight Engine.
-
-Provides a professionally designed dark theme and a helper to apply it.
+Theme System — dark and light palettes and the stylesheet built from them.
 
 Usage::
 
     from ui.theme import apply_theme, Theme
 
-    apply_theme(app, Theme.DARK)       # apply dark mode
+    apply_theme(app, Theme.DARK)
+    colors()["accent"]                 # palette of the theme in use
 """
 
 from __future__ import annotations
 
 from enum import Enum
+from pathlib import Path
 from typing import Dict
 
 from PySide6.QtGui import QFont, QFontDatabase
@@ -67,6 +67,8 @@ def resolve_theme(theme: Theme) -> Theme:
 
 PALETTE: Dict[Theme, Dict[str, str]] = {
     Theme.DARK: {
+        "chevron":       (Path(__file__).parent / "assets" / "chevron-dark.svg").as_posix(),
+        "check":         (Path(__file__).parent / "assets" / "check.svg").as_posix(),
         # Backgrounds
         "bg_base":       "#0f172a",    # main window
         "bg_surface":    "#17213a",    # cards, panels
@@ -112,6 +114,8 @@ PALETTE: Dict[Theme, Dict[str, str]] = {
         "selection_text": "#ecf1ff",
     },
     Theme.LIGHT: {
+        "chevron":       (Path(__file__).parent / "assets" / "chevron-light.svg").as_posix(),
+        "check":         (Path(__file__).parent / "assets" / "check.svg").as_posix(),
         # Backgrounds
         "bg_base":       "#f8fafc",
         "bg_surface":    "#ffffff",
@@ -369,10 +373,9 @@ QComboBox::drop-down {{
 }}
 
 QComboBox::down-arrow {{
-    image: none;
-    border-left: 5px solid transparent;
-    border-right: 5px solid transparent;
-    border-top: 6px solid {p['text_dim']};
+    image: url("{p['chevron']}");
+    width: 12px;
+    height: 12px;
     margin-right: 8px;
 }}
 
@@ -389,9 +392,13 @@ QComboBox QAbstractItemView {{
 /* ================================================================
    Scroll Area / Scrollbars
    ================================================================ */
-QScrollArea {{
+QScrollArea, QScrollArea > QWidget, QWidget[class="page"] {{
     background-color: {p['bg_base']};
     border: none;
+}}
+
+QScrollBar::add-page, QScrollBar::sub-page {{
+    background: transparent;
 }}
 
 QScrollBar:vertical {{
@@ -467,7 +474,7 @@ QStatusBar QLabel {{
 /* ================================================================
    Message Box
    ================================================================ */
-QMessageBox {{
+QMessageBox, QDialog {{
     background-color: {p['bg_surface']};
     color: {p['text']};
 }}
@@ -526,6 +533,53 @@ QToolButton:hover {{
 QToolButton::menu-indicator {{
     image: none;
     width: 0;
+}}
+
+/* ================================================================
+   Tables
+   ================================================================ */
+QTableWidget {{
+    background: transparent;
+    border: none;
+    font-size: 10pt;
+    selection-background-color: {p['selection_bg']};
+    selection-color: {p['selection_text']};
+}}
+
+QHeaderView, QHeaderView::section {{
+    background: transparent;
+    color: {p['text_muted']};
+    border: none;
+    font-size: 9pt;
+    padding: 4px 6px;
+}}
+
+QHeaderView::section {{
+    border-bottom: 1px solid {p['border']};
+}}
+
+QStatusBar::item {{
+    border: none;
+}}
+
+QCheckBox {{
+    background: transparent;
+    font-size: 10pt;
+    spacing: 6px;
+}}
+
+QCheckBox::indicator {{
+    width: 16px;
+    height: 16px;
+    border: 1px solid {p['border_light']};
+    border-radius: 4px;
+    background: {p['bg_input']};
+}}
+
+QCheckBox::indicator:checked {{
+    background: {p['accent']};
+    border-color: {p['accent']};
+    image: url("{p['check']}");
 }}
 
 /* ================================================================
@@ -611,33 +665,35 @@ QPushButton[class="action-destructive"]:hover {{
 
 # Pre-built stylesheets
 _STYLESHEETS: Dict[Theme, str] = {
-    Theme.DARK: _build_qss(PALETTE[Theme.DARK]),
-    Theme.LIGHT: _build_qss(PALETTE[Theme.LIGHT]),
+    theme: _build_qss(palette) for theme, palette in PALETTE.items()
 }
 
-
-def get_stylesheet(theme: Theme) -> str:
-    """Return the full QSS string for the given theme."""
-    resolved = resolve_theme(theme)
-    return _STYLESHEETS[resolved]
+_current: Theme = Theme.DARK
 
 
-def get_palette(theme: Theme) -> Dict[str, str]:
-    """Return the colour palette dict for the given theme."""
-    resolved = resolve_theme(theme)
-    return PALETTE[resolved]
+def current_theme() -> Theme:
+    """The theme chosen by the user (may be ``SYSTEM``)."""
+    return _current
+
+
+def colors() -> Dict[str, str]:
+    """Palette of the theme in use."""
+    return PALETTE[resolve_theme(_current)]
+
+
+def severity_color(severity: str) -> str:
+    """Colour for an anomaly severity label."""
+    key = {"High": "red", "Medium": "orange", "Low": "yellow"}.get(severity, "text_muted")
+    return colors()[key]
 
 
 def apply_theme(app, theme: Theme) -> None:
-    """Apply a theme to the given QApplication."""
-    preferred_fonts = [
-        "Inter",
-        "Segoe UI Variable Text",
-        "Segoe UI",
-        "Roboto",
-        "Noto Sans",
-    ]
+    """Make *theme* current and apply it to the QApplication."""
+    global _current
+    _current = theme
     available = set(QFontDatabase.families())
-    selected = next((name for name in preferred_fonts if name in available), "Segoe UI")
-    app.setFont(QFont(selected, 10))
-    app.setStyleSheet(get_stylesheet(theme))
+    family = next((name for name in ("Inter", "Segoe UI Variable Text", "Segoe UI",
+                                     "Roboto", "Noto Sans") if name in available), None)
+    if family:
+        app.setFont(QFont(family, 10))
+    app.setStyleSheet(_STYLESHEETS[resolve_theme(theme)])

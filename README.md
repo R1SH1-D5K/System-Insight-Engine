@@ -1,122 +1,87 @@
 # System Insight Engine
 
-**Intelligent Local Observability Engine** — a desktop application that monitors system performance, detects anomalies using machine learning, explains root causes, forecasts resource exhaustion, and generates diagnostic reports. All processing is local; no cloud services required.
+A desktop app that watches your PC, learns what is normal for it, and explains
+what is not. It records CPU, RAM, disk, GPU and process data, flags unusual
+behaviour with machine learning, forecasts when the system drive will fill up,
+and exports PDF reports.
 
----
+Everything runs and stays on your computer. The only outgoing traffic is the
+optional alert webhook, which is off until you enter a URL.
 
-## Features
+## Quick start
 
-| Category | Capability |
-|---|---|
-| **Monitoring** | CPU, RAM, Disk, GPU (NVIDIA via `nvidia-smi`), process count |
-| **Anomaly Detection** | IsolationForest with composite scoring (ISO + z-score + trend) |
-| **Context-Aware Models** | Separate baselines for weekday-day, weekday-night, and weekend |
-| **Root-Cause Analysis** | Ranked z-score attribution per metric with suggested actions |
-| **Predictive Engine** | Disk time-to-full, memory-leak detection, CPU risk forecasting |
-| **Process Intelligence** | Per-process memory baselines and anomaly flagging |
-| **Health Score** | Single 0–100 gauge combining all risk signals |
-| **Timeline** | Live chart with anomaly density shading and clickable markers |
-| **Insights** | Drill-down view: contributors, forecasts, process anomalies, actions |
-| **Diagnostic Report** | Export a multi-page PDF with graphs, anomaly tables, and forecasts |
-| **Data Retention** | Configurable pruning of old data (default 30 days) |
-
----
-
-## Quickstart
+Needs Python 3.11 or newer.
 
 ```bash
-# 1. Clone & enter
-git clone <repo-url>
-cd system-insight-engine
-
-# 2. Create a virtual environment
+git clone https://github.com/R1SH1-D5K/System-Insight-Engine.git
+cd System-Insight-Engine
 python -m venv .venv
-# Windows:
-.venv\Scripts\activate
-# macOS / Linux:
-source .venv/bin/activate
-
-# 3. Install dependencies
+.venv\Scripts\activate          # macOS / Linux: source .venv/bin/activate
 pip install -r requirements.txt
-
-# 4. Run the application
 python main.py
 ```
 
-The UI will launch with three tabs: **Dashboard**, **Timeline**, and **Insights**. Metrics are collected every 5 seconds; anomalies are detected in the background every 60 seconds.
+Anomaly detection starts after about 10 minutes of data (120 samples) and gets
+better as it sees more of your normal use.
 
----
+## What you see
 
-## GPU Support
+- **Dashboard**: health score, current usage, the busiest applications and
+  recent anomalies.
+- **Timeline**: 15 minutes to 7 days of history. Hover to read values, drag to
+  pan, scroll to zoom, click a marker to open that anomaly. Gaps mean the app
+  was not running.
+- **Insights**: for each anomaly, what stood out compared with normal, the trend
+  around it and what to do. Acknowledge, snooze or dismiss it here.
 
-GPU metrics require an NVIDIA GPU with `nvidia-smi` available in your `PATH`. If unavailable (or the GPU vendor is not NVIDIA), GPU fields gracefully degrade to "Not Available".
+Press F1 in the app for the keyboard shortcuts. GPU data needs an NVIDIA card.
 
----
+## How detection works
 
-## Running Tests
+1. Each sample is smoothed over three readings, so a single spike is ignored.
+2. An IsolationForest looks for unusual combinations of CPU, RAM, GPU and process
+   count. A sample is considered only if a metric is also clearly *above* its
+   normal level. An idle PC is not an anomaly.
+3. It is scored from 0 to 1:
 
-```bash
-# All unit tests
-python -m pytest tests/ -v
+   | Part | Weight |
+   |---|---|
+   | IsolationForest | 40 % |
+   | Distance from normal (z-scores) | 25 % |
+   | Model for this time (weekday, weeknight, weekend) | 20 % |
+   | Recent trend | 15 % |
 
-# Individual test files
-python tests/test_db_schema.py
-python tests/test_root_cause.py
-python tests/test_predictive.py
-python tests/test_anomaly_detector.py
+4. CPU at 95 % or RAM at 92 % for a minute is always reported as high.
+5. Neighbouring samples become one event, reported at its peak.
 
-# Smoke tests (require collected data in system_metrics.db)
-python tests/analysis_test.py
-python tests/root_cause_test.py
+Disk usage is kept out of the model because it is a level, not behaviour. The
+app reports a system drive that is 90 % full, at most once a day.
+
+The models relearn at start and every six hours, normally from the last 7 days.
+
+## Settings and data
+
+Open **Settings** (Ctrl+,) to change the sampling interval, retention, detection
+sensitivity, alerts and theme. Changes apply immediately. Defaults are in
+`config.py`.
+
+The database, models, reports and log are stored in the project folder and are
+ignored by git, since they contain the names of programs you run. Set
+`SIE_DATA_DIR` to store them elsewhere. Data older than the retention period (30
+days by default) is deleted.
+
+## Code layout
+
+```
+main.py                 start-up and shutdown
+engine.py               background threads; the UI's only link to them
+config.py               defaults and stored settings
+monitor/collector.py    reads the system (psutil, nvidia-smi)
+database/db_manager.py  SQLite storage
+analysis/               detection, root cause, forecasts, health, alerts
+reports/                PDF report
+ui/                     one module per tab, plus dialogs, widgets and theme
+tests/                  pytest suite
 ```
 
----
-
-## Project Structure
-
-```
-main.py                     # Entry point
-config.py                   # Centralized settings & logging
-database/
-  db_manager.py             # Thread-safe SQLite manager
-monitor/
-  collector.py              # System metrics collector (psutil + nvidia-smi)
-analysis/
-  anomaly_detector.py       # IsolationForest + composite scoring
-  root_cause.py             # Z-score root-cause analyzer
-  predictive.py             # Disk forecast, memory-leak, CPU risk
-  context_model.py          # Per-context IsolationForest models
-  process_baseline.py       # Per-process memory/CPU baselines
-  health_score.py           # Health scoring engine (0–100)
-  models/                   # Persisted model artifacts (joblib)
-ui/
-  main_window.py            # PySide6 UI (Dashboard, Timeline, Insights)
-reports/
-  report_generator.py       # PDF diagnostic report builder
-tests/
-  test_db_schema.py         # DB unit tests
-  test_root_cause.py        # Root-cause unit tests
-  test_predictive.py        # Predictive engine unit tests
-  test_anomaly_detector.py  # Anomaly detector unit tests
-  analysis_test.py          # Full pipeline smoke test
-  root_cause_test.py        # Root-cause smoke test
-docs/
-  architecture.md           # Architecture overview
-  future-work.md            # Roadmap
-```
-
----
-
-## Configuration
-
-Edit `config.py` to change:
-
-- `SAMPLING_INTERVAL_SECONDS` — metric collection interval (default 5)
-- `RETENTION_DAYS` — how long to keep data (default 30)
-- Anomaly scoring weights, severity thresholds, health weights, etc.
-
----
-
-## License
-
-Local-only open-source project. See repository for license details.
+Run the tests with `python -m pytest`.
