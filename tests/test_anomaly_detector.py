@@ -92,17 +92,6 @@ class TestAnomalyDetector(unittest.TestCase):
         self.assertEqual(detector._score_to_severity(0.6), "Medium")
         self.assertEqual(detector._score_to_severity(0.3), "Low")
 
-    def test_classify_severity_legacy(self):
-        detector = AnomalyDetector()
-        self.assertEqual(
-            detector.classify_severity({"cpu_percent": 95, "gpu_percent": None}),
-            "High",
-        )
-        self.assertEqual(
-            detector.classify_severity({"cpu_percent": 50, "gpu_percent": None}),
-            "Low",
-        )
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -25,20 +25,23 @@ class DatabaseManager:
     _ANOMALY_KEYS = (
         "id", "timestamp", "anomaly_score", "severity", "description",
         "inserted_at", "status", "duration_s", "recurrence_count",
-        "root_cause_json",
+        "root_cause_json", "snoozed_until",
     )
 
     _BASELINE_KEYS = (
         "id", "process_name", "median_memory_mb", "median_cpu_percent",
-        "sample_count", "last_seen",
+        "sample_count", "last_seen", "memory_var", "basis",
     )
 
     _NOTIFICATION_KEYS = (
         "id", "timestamp", "level", "channel", "message", "anomaly_id",
     )
 
-    def __init__(self, db_path: str = "system_metrics.db") -> None:
-        self.db_path = db_path
+    def __init__(self, db_path=None) -> None:
+        if db_path is None:
+            from config import DB_PATH
+            db_path = DB_PATH
+        self.db_path = str(db_path)
         self._lock = threading.RLock()
         self.connection: Optional[sqlite3.Connection] = None
         self._initialize_database()
@@ -49,7 +52,10 @@ class DatabaseManager:
 
     def _initialize_database(self) -> None:
         """Create / migrate all tables."""
-        self.connection = sqlite3.connect(self.db_path, check_same_thread=False)
+        self.connection = sqlite3.connect(self.db_path, check_same_thread=False, timeout=10)
+        # WAL lets other tools read the file while the app is writing.
+        self.connection.execute("PRAGMA journal_mode=WAL")
+        self.connection.execute("PRAGMA synchronous=NORMAL")
         cur = self.connection.cursor()
 
         # --- system_metrics -------------------------------------------
@@ -91,6 +97,7 @@ class DatabaseManager:
         self._add_column_if_missing(cur, "anomalies", "duration_s", "REAL")
         self._add_column_if_missing(cur, "anomalies", "recurrence_count", "INTEGER DEFAULT 0")
         self._add_column_if_missing(cur, "anomalies", "root_cause_json", "TEXT")
+        self._add_column_if_missing(cur, "anomalies", "snoozed_until", "TEXT")
 
         # --- process_baselines ----------------------------------------
         cur.execute("""
@@ -103,6 +110,11 @@ class DatabaseManager:
                 last_seen TEXT
             )
         """)
+
+        self._add_column_if_missing(cur, "process_baselines", "memory_var", "REAL")
+        # 'app' = all processes sharing a name are summed.  Rows without it come
+        # from older versions that mixed individual processes; they restart.
+        self._add_column_if_missing(cur, "process_baselines", "basis", "TEXT")
 
         # --- notification_log -----------------------------------------
         cur.execute("""
@@ -234,6 +246,44 @@ class DatabaseManager:
             )
             return [self._row_to_dict(r, self._ROW_KEYS) for r in cur.fetchall()]
 
+    def get_metrics_in_range(self, start_iso: str, end_iso: str) -> List[Dict]:
+        """Return metrics rows within [start, end] (oldest -> newest)."""
+        with self._lock:
+            cur = self._exec(
+                f"""SELECT {', '.join(self._ROW_KEYS)} FROM system_metrics
+                    WHERE timestamp >= ? AND timestamp <= ?
+                    ORDER BY timestamp ASC""",
+                (start_iso, end_iso),
+            )
+            return [self._row_to_dict(r, self._ROW_KEYS) for r in cur.fetchall()]
+
+    def get_metrics_after_id(self, row_id: int) -> List[Dict]:
+        """Return rows inserted after *row_id* (oldest -> newest)."""
+        with self._lock:
+            cur = self._exec(
+                f"""SELECT {', '.join(self._ROW_KEYS)} FROM system_metrics
+                    WHERE id > ? ORDER BY id ASC""",
+                (row_id,),
+            )
+            return [self._row_to_dict(r, self._ROW_KEYS) for r in cur.fetchall()]
+
+    def get_hourly_disk_usage(self, days: int = 14) -> List[Dict]:
+        """Average disk usage per clock hour, covering the *days* before the
+        newest sample."""
+        latest = self.get_latest_metrics()
+        if latest is None:
+            return []
+        cutoff = (datetime.fromisoformat(latest["timestamp"])
+                  - timedelta(days=days)).isoformat()
+        with self._lock:
+            cur = self._exec(
+                """SELECT substr(timestamp, 1, 13) || ':00:00', AVG(disk_percent)
+                   FROM system_metrics WHERE timestamp >= ?
+                   GROUP BY 1 ORDER BY 1""",
+                (cutoff,),
+            )
+            return [{"timestamp": r[0], "disk_percent": r[1]} for r in cur.fetchall()]
+
     def get_metrics_by_timestamp(self, timestamp_iso: str) -> Optional[Dict]:
         """Return the metrics row matching *timestamp_iso* (exact match)."""
         with self._lock:
@@ -281,10 +331,12 @@ class DatabaseManager:
         with self._lock:
             cur = self._exec(
                 """SELECT id, timestamp, anomaly_score, severity, description,
-                          inserted_at, COALESCE(status, 'active') as status,
+                          inserted_at, CASE WHEN status = 'snoozed' AND
+                                    COALESCE(snoozed_until, '') <= strftime('%Y-%m-%dT%H:%M:%f', 'now', 'localtime')
+                               THEN 'active' ELSE COALESCE(status, 'active') END as status,
                           COALESCE(duration_s, 0) as duration_s,
                           COALESCE(recurrence_count, 0) as recurrence_count,
-                          root_cause_json
+                          root_cause_json, snoozed_until
                    FROM anomalies ORDER BY timestamp DESC LIMIT ?""",
                 (limit,),
             )
@@ -295,10 +347,12 @@ class DatabaseManager:
         with self._lock:
             cur = self._exec(
                 """SELECT id, timestamp, anomaly_score, severity, description,
-                          inserted_at, COALESCE(status, 'active') as status,
+                          inserted_at, CASE WHEN status = 'snoozed' AND
+                                    COALESCE(snoozed_until, '') <= strftime('%Y-%m-%dT%H:%M:%f', 'now', 'localtime')
+                               THEN 'active' ELSE COALESCE(status, 'active') END as status,
                           COALESCE(duration_s, 0) as duration_s,
                           COALESCE(recurrence_count, 0) as recurrence_count,
-                          root_cause_json
+                          root_cause_json, snoozed_until
                    FROM anomalies
                    WHERE timestamp >= ? AND timestamp <= ?
                    ORDER BY timestamp ASC""",
@@ -306,12 +360,14 @@ class DatabaseManager:
             )
             return [self._row_to_dict(r, self._ANOMALY_KEYS) for r in cur.fetchall()]
 
-    def update_anomaly_status(self, anomaly_id: int, status: str) -> None:
+    def update_anomaly_status(
+        self, anomaly_id: int, status: str, snoozed_until: Optional[str] = None,
+    ) -> None:
         """Update the status of an anomaly (active/acknowledged/snoozed/dismissed)."""
         with self._lock:
             self._exec(
-                "UPDATE anomalies SET status = ? WHERE id = ?",
-                (status, anomaly_id),
+                "UPDATE anomalies SET status = ?, snoozed_until = ? WHERE id = ?",
+                (status, snoozed_until, anomaly_id),
             )
             self.connection.commit()  # type: ignore[union-attr]
 
@@ -356,12 +412,51 @@ class DatabaseManager:
                 )
             self.connection.commit()  # type: ignore[union-attr]
 
+    def update_process_baselines(self, processes: List[Dict]) -> None:
+        """Fold one sample of per-application totals into the baselines.
+
+        Mean and variance are exponentially weighted with a floor on the
+        weight, so a baseline keeps adapting instead of freezing with age.
+        """
+        now = datetime.now().isoformat()
+        with self._lock:
+            for proc in processes:
+                row = self._exec(
+                    """SELECT median_memory_mb, median_cpu_percent, sample_count,
+                              memory_var, basis
+                       FROM process_baselines WHERE process_name = ?""",
+                    (proc["name"],),
+                ).fetchone()
+                mem, cpu = proc["memory_mb"], proc["cpu_percent"]
+                count, var = 1, 0.0
+                if row and row[4] == "app":
+                    count = (row[2] or 0) + 1
+                    alpha = max(2.0 / (count + 1), 0.005)
+                    diff = mem - (row[0] or 0.0)
+                    mem = (row[0] or 0.0) + alpha * diff
+                    var = (1 - alpha) * ((row[3] or 0.0) + alpha * diff * diff)
+                    cpu = (row[1] or 0.0) + alpha * (cpu - (row[1] or 0.0))
+                self._exec(
+                    """INSERT INTO process_baselines
+                       (process_name, median_memory_mb, median_cpu_percent,
+                        sample_count, last_seen, memory_var, basis)
+                       VALUES (?,?,?,?,?,?,'app')
+                       ON CONFLICT(process_name) DO UPDATE SET
+                         median_memory_mb=excluded.median_memory_mb,
+                         median_cpu_percent=excluded.median_cpu_percent,
+                         sample_count=excluded.sample_count,
+                         last_seen=excluded.last_seen,
+                         memory_var=excluded.memory_var, basis='app'""",
+                    (proc["name"], mem, cpu, count, now, var),
+                )
+            self.connection.commit()  # type: ignore[union-attr]
+
     def get_process_baseline(self, process_name: str) -> Optional[Dict]:
         """Return the baseline row for *process_name*, or ``None``."""
         with self._lock:
             cur = self._exec(
                 """SELECT id, process_name, median_memory_mb, median_cpu_percent,
-                          sample_count, last_seen
+                          sample_count, last_seen, memory_var, basis
                    FROM process_baselines WHERE process_name = ?""",
                 (process_name,),
             )
@@ -373,7 +468,7 @@ class DatabaseManager:
         with self._lock:
             cur = self._exec(
                 """SELECT id, process_name, median_memory_mb, median_cpu_percent,
-                          sample_count, last_seen
+                          sample_count, last_seen, memory_var, basis
                    FROM process_baselines ORDER BY process_name ASC"""
             )
             return [self._row_to_dict(r, self._BASELINE_KEYS) for r in cur.fetchall()]
@@ -492,7 +587,7 @@ class DatabaseManager:
         cutoff = (datetime.now() - timedelta(days=days)).isoformat()
         with self._lock:
             cur = self._exec(
-                """SELECT CAST(strftime('%%H', timestamp) AS INTEGER) as hour,
+                """SELECT CAST(strftime('%H', timestamp) AS INTEGER) as hour,
                           COUNT(*) as cnt
                    FROM anomalies WHERE timestamp >= ?
                    GROUP BY hour ORDER BY hour""",
@@ -502,6 +597,7 @@ class DatabaseManager:
 
     def close(self) -> None:
         """Close the database connection."""
-        if self.connection:
-            self.connection.close()
-            self.connection = None
+        with self._lock:
+            if self.connection:
+                self.connection.close()
+                self.connection = None

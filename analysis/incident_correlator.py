@@ -87,7 +87,7 @@ def _identify_correlated_metrics(
                 rc = json.loads(rc_raw)
                 for c in rc.get("contributors", []):
                     m = c.get("metric", "")
-                    z = abs(c.get("z", 0))
+                    z = max(0.0, c.get("z", 0))
                     if m and z > metric_zscore_max[m]:
                         metric_zscore_max[m] = z
             except (json.JSONDecodeError, TypeError, ValueError):
@@ -115,7 +115,7 @@ def _build_cross_metric_summary(correlated: List[Dict], count: int) -> str:
     if not correlated:
         return ""
 
-    significant = [c for c in correlated if c["max_z"] >= 1.5 or c["hit_count"] >= 2]
+    significant = [c for c in correlated if c["max_z"] >= 1.5]
     if not significant:
         return ""
 
@@ -125,9 +125,9 @@ def _build_cross_metric_summary(correlated: List[Dict], count: int) -> str:
     if len(names) == 1:
         return f"Driven primarily by {names[0]}"
     elif len(names) == 2:
-        return f"{names[0]} and {names[1]} co-spiked"
+        return f"{names[0]} and {names[1]} rose together"
     else:
-        return f"{', '.join(names[:-1])}, and {names[-1]} co-spiked"
+        return f"{', '.join(names[:-1])}, and {names[-1]} rose together"
 
 
 def correlate_incidents(
@@ -169,9 +169,11 @@ def correlate_incidents(
         try:
             dt = datetime.fromisoformat(a["timestamp"])
             parsed.append((dt, a))
-        except (KeyError, ValueError):
+        except (KeyError, TypeError, ValueError):
             continue
 
+    if not parsed:
+        return []
     parsed.sort(key=lambda x: x[0])
 
     # Greedy clustering

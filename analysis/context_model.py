@@ -9,12 +9,14 @@ for each usage period.
 from __future__ import annotations
 
 import logging
-import os
+import warnings
 from datetime import datetime
 from pathlib import Path
 from typing import Dict, List, Optional
 
 import numpy as np
+
+from config import MODELS_DIR as _MODELS_DIR
 
 try:
     from sklearn.ensemble import IsolationForest
@@ -29,9 +31,6 @@ except ImportError:  # pragma: no cover
 
 logger = logging.getLogger("system_insight_engine")
 
-# Directory for persisted model artifacts
-_MODELS_DIR = Path(__file__).resolve().parent / "models"
-_MODELS_DIR.mkdir(parents=True, exist_ok=True)
 
 CONTEXTS = ("weekday_day", "weekday_night", "weekend")
 
@@ -180,7 +179,11 @@ class ContextManager:
             path = self._model_path(ctx)
             if path.exists():
                 try:
-                    self.models[ctx] = joblib.load(path)
+                    # sklearn only warns when a model was saved by another
+                    # version; such a model can misbehave, so retrain instead.
+                    with warnings.catch_warnings():
+                        warnings.simplefilter("error")
+                        self.models[ctx] = joblib.load(path)
                     logger.info("Loaded model for context '%s'.", ctx)
                 except Exception as exc:
                     logger.warning(
